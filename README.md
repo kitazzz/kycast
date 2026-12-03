@@ -20,8 +20,8 @@ function canShip({ orderStatus, creditHold }: ShippingFacts) {
 
 ```ts
 expect(canShip({ orderStatus: "APPROVED", creditHold: false })).toBe(true)
-expect(canShip({ orderStatus: "APPROVED", creditHold: true  })).toBe(false)
-expect(canShip({ orderStatus: "PENDING",  creditHold: false })).toBe(false)
+expect(canShip({ orderStatus: "APPROVED", creditHold: true })).toBe(false)
+expect(canShip({ orderStatus: "PENDING", creditHold: false })).toBe(false)
 ```
 
 Ask the person who owns the shipping rule whether the expected results are right and which cases are missing. A database integration test can check that the handler reads the right customer and holds the locks through the update.
@@ -55,7 +55,9 @@ const shipped = await db.transaction().execute((tx) =>
 )
 ```
 
-Each read issues a separate `SELECT ... FOR UPDATE`. Once acquired, each lock holds until the transaction ends, so a competing change to either row waits. PostgreSQL also accepts a locking SELECT in autocommit mode, but its implicit transaction ends with that statement. A later update is then outside the lock's protection. The kycast table helpers catch this mistake: requesting `forUpdate` outside a transaction raises `KycastInputError` before any SQL is sent. [PostgreSQL transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html) · [Row-level locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
+Each read issues a separate `SELECT ... FOR UPDATE`. Once acquired, each lock holds until the transaction ends, so a competing change to either row waits. Two shipments for different orders of the same customer both request an exclusive lock on that customer row. The second waits there until the first transaction ends. Acquire locks in a consistent order across handlers (order first, then customer here) to reduce the risk of deadlocks.
+
+PostgreSQL also accepts a locking SELECT in autocommit mode, but its implicit transaction ends with that statement. A later update is then outside the lock's protection. The kycast table helpers catch this mistake: requesting `forUpdate` outside a transaction raises `KycastInputError` before any SQL is sent. [PostgreSQL transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html) · [Row-level locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
 
 For a screen preview, omit the locks and call the same policy with the values you read. To fetch both tables in a single SQL statement, use a [join helper](#joining-two-tables). A left join returns `null` for the customer when there is no match.
 
@@ -72,7 +74,7 @@ For table-oriented CRUD, repositories that mostly forward reads and copy fields 
 ### Design principles
 
 - **Testable business rules** — Fetch the inputs in a database callback and pass them to ordinary functions. Test those functions with plain values.
-- **No magic** — kycast does not manage transactions, retries or locking. Bring your own transaction and pass it in.
+- **Explicit transactions and locks** — The caller starts the transaction and controls retries. Pass the transaction to kycast and request row locks on individual table reads with `forUpdate`. A locking read outside a transaction raises `KycastInputError`.
 - **Two levels of access** — `cast.table()` for everyday CRUD; `cast.query()` as an escape hatch with the full Kysely query builder.
 - **Observable** — `kycastLogger()` records every query and every failed query in a structured format.
 
@@ -83,11 +85,11 @@ For table-oriented CRUD, repositories that mostly forward reads and copy fields 
 
 ## Supported databases
 
-| Database | Table and join helpers | Verification |
-| --- | --- | --- |
-| SQLite | CRUD and all four joins. Use SQLite 3.39+ for RIGHT and FULL joins. | SQLite through better-sqlite3 |
-| PostgreSQL | CRUD and all four joins | PostgreSQL through PGlite in-process. A standalone server connection via pg is outside the current test suite. |
-| TailorDB | CRUD and all four joins with an explicit projection. Upserts take one conflict column. | Official TailorDB dialect with a PGlite-backed client. Hosted SQL proxy and workspace permissions are unverified. |
+| Database | Table and join helpers | Table reads with `forUpdate` | Verification |
+| --- | --- | --- | --- |
+| SQLite | CRUD and all four joins. Use SQLite 3.39+ for RIGHT and FULL joins. | Unsupported | SQLite through better-sqlite3 |
+| PostgreSQL | CRUD and all four joins | Supported | PostgreSQL through PGlite in-process. A standalone server connection via pg is outside the current test suite. |
+| TailorDB | CRUD and all four joins with an explicit projection. Upserts take one conflict column. | Supported by the SQL proxy syntax | Official TailorDB dialect with a PGlite-backed client. Hosted SQL proxy and workspace permissions are unverified. |
 
 For TailorDB, see [connection setup and examples](#tailordb). Other Kysely dialects can use `cast.query()` with the SQL features their database supports. The Table API requires `RETURNING` and `ON CONFLICT` and does not support MySQL.
 
