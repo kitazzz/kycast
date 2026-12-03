@@ -6,8 +6,6 @@ A thin [Kysely](https://kysely.dev/) wrapper that puts database I/O and business
 
 Suppose both the order screen and a batch job can release an order for shipping. If each reads the database and checks eligibility inline, a change to the shipping policy has to reach both callers.
 
-With kycast, one callback names the tables and gathers the inputs. A plain function owns the decision. This is the *functional core, imperative shell* pattern. You can use the same pattern with Kysely directly. kycast supplies typed CRUD helpers for the named tables, so the reads are visible together without a repository class for each table.
-
 An order can ship when its status is approved and the customer has no credit hold. Both callers can use the same rule:
 
 ```ts
@@ -18,21 +16,31 @@ function canShip({ orderStatus, creditHold }: ShippingFacts) {
 }
 ```
 
-### Reading from multiple tables
+In domain-driven design (DDD), you might express this rule as a shipping policy and load the aggregates through repositories. That works well when the aggregates enforce invariants of their own. In a CRUD application where each repository mostly forwards calls to one table, creating repositories and mapping rows into entities can take more code than the rule itself. kycast gives the use case typed table helpers for gathering facts and saving the outcome.
 
-Name the tables together to get their typed CRUD helpers in one callback. Here the first SELECT finds the order. The second uses its customer ID to look up the credit hold. The callback translates both records into the facts the shipping rule needs.
+### Confirm a shipment while the decision is still valid
+
+An order can be cancelled or a customer put on credit hold after the screen shows that shipping is allowed. At confirmation, read and lock both rows in the same transaction, check the policy, then record the shipment. This example uses PostgreSQL and assumes that the order's status column accepts `SHIPPED`.
 
 ```ts
-const facts = await cast.table("orders", "customers")(async ({ orders, customers }) => {
-  const order = await orders.getOrThrow(orderId)
-  const customer = await customers.getOrThrow(order.customerId)
-  return { orderStatus: order.status, creditHold: customer.creditHold }
-})
+const shipped = await db.transaction().execute((tx) =>
+  kycast(tx).table("orders", "customers")(async ({ orders, customers }) => {
+    const order = await orders.getOrThrow(orderId, { forUpdate: true })
+    const customer = await customers.getOrThrow(order.customerId, { forUpdate: true })
 
-const allowed = canShip(facts)
+    if (!canShip({ orderStatus: order.status, creditHold: customer.creditHold })) {
+      throw new Error(`Order ${order.id} cannot ship`)
+    }
+    return orders.update(order.id, { status: "SHIPPED" })
+  }),
+)
 ```
 
-These are two SQL statements. To fetch both sides in one SQL statement, use a [join helper](#joining-two-tables). To test the shipping policy, call the same function with plain values:
+Each read issues a separate `SELECT ... FOR UPDATE`. Once acquired, each lock holds until the transaction ends, so a competing change to either row waits. PostgreSQL also accepts a locking SELECT in autocommit mode, but its implicit transaction ends with that statement. A later update is then outside the lock's protection. The kycast table helpers catch this mistake: requesting `forUpdate` outside a transaction raises `KycastInputError` before any SQL is sent. [PostgreSQL transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html) · [Row-level locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
+
+For a screen preview, omit the locks and call the same policy with the values you read. To fetch both tables in a single SQL statement, use a [join helper](#joining-two-tables). A left join returns `null` for the customer when there is no match.
+
+### Test the shipping rule with plain values
 
 ```ts
 expect(canShip({ orderStatus: "APPROVED", creditHold: false })).toBe(true)
@@ -40,9 +48,15 @@ expect(canShip({ orderStatus: "APPROVED", creditHold: true  })).toBe(false)
 expect(canShip({ orderStatus: "PENDING",  creditHold: false })).toBe(false)
 ```
 
-A database integration test covers the lookup. If billing later represents a credit hold with a different field, translate it to `ShippingFacts.creditHold` at the boundary. In DDD terms, this keeps the shipping policy independent of the billing model.
+Integration tests cover the order-to-customer lookup and lock behavior. Policy tests can cover each new shipping condition with plain values.
 
-This example answers “can it ship?” using the values just read. To actually release the shipment, account for changes to **both** the order status and the customer's credit hold before committing. See [Concurrent requests](#concurrent-requests) and [Lock rows before updating them](#lock-rows-before-updating-them).
+### Keep billing changes at the boundary
+
+If billing replaces its credit-hold flag with several review statuses, translate them into `ShippingFacts.creditHold` where the callback reads the customer. As long as the shipping rule stays the same, its function and tests can stay the same too. This translation serves the same purpose as an anti-corruption layer between bounded contexts in DDD.
+
+### When kycast fits
+
+kycast fits applications where use cases work directly with tables and need a convenient way to read, make a decision and commit it safely. If your aggregate already controls the shipping transition and protects its invariants, keep that transition on the aggregate. You can use kycast inside its repository if the table helpers save work.
 
 ### Design principles
 
