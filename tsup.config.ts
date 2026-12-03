@@ -3,7 +3,8 @@ import { defineConfig } from "tsup";
 export default defineConfig({
   entry: ["src/index.ts"],
   format: ["cjs", "esm"],
-  dts: true,
+  // Declarations are bundled by scripts/build-dts.mjs (see rollup.dts.config.mjs)
+  dts: false,
   sourcemap: true,
   clean: true,
 });
