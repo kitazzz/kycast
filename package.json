@@ -39,9 +39,9 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && node scripts/build-dts.mjs",
     "dev": "tsup --watch",
-    "prepare": "tsup",
+    "prepare": "tsup && node scripts/build-dts.mjs",
     "test": "vitest",
     "test:run": "vitest run",
     "typecheck": "tsc --noEmit",
@@ -57,6 +57,8 @@
     "better-sqlite3": "^12.6.2",
     "kysely": "^0.28.11",
     "kysely-pglite-dialect": "^1.4.0",
+    "rollup": "4.59.0",
+    "rollup-plugin-dts": "6.5.1",
     "tsup": "^8.0.0",
     "typescript": "^5.0.0",
     "vitest": "^3.0.0"
