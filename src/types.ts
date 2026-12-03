@@ -179,20 +179,3 @@ export interface TableEnv<DB, TTable extends IdTable<DB>> {
   /** 冪等。対象が存在しなくても成功する */
   delete(id: string): Promise<void>;
 }
-
-// --- read → decide → write ---
-
-/**
- * 読み込み → 判定 → 保存 の 3 段で処理を書く形式。
- * decide は同期関数で、ここで例外を投げれば write は実行されない。
- */
-export type Flow<Env, R, P, W> = {
-  /** 判定に必要な値を DB から読む */
-  read: (env: Env) => Promise<R>;
-  /** 読んだ値から保存内容を決める。I/O をせず、同期で返す */
-  decide: (current: R) => P;
-  /** decide の結果を保存する。current は read が返した値 */
-  write: (env: Env, decision: P, current: R) => Promise<W>;
-} & (P extends PromiseLike<unknown>
-  ? { decide: "decide() must be synchronous: do I/O in read() or write()" }
-  : unknown);

@@ -29,7 +29,7 @@ describe.each(DIALECTS)("$name: README examples", ({ create }) => {
       .execute();
   });
 
-  it("Motivation: preview (steps) と confirm (read → decide → write) が同じ金額規則を使う", async () => {
+  it("Motivation: preview (steps) と confirm が同じ金額規則を使う", async () => {
     const cast = kycast(ctx.db);
     const orders = cast.table("orders");
     const reservationAmount = (amount: number) => Math.round(amount * 1.1);
@@ -46,31 +46,12 @@ describe.each(DIALECTS)("$name: README examples", ({ create }) => {
       if (order.status !== "PENDING") throw new Error("Cannot reserve");
       return { status: "RESERVED", amount: reservationAmount(order.amount) };
     };
-    const reserved = await orders({
-      read: ({ getOrThrow }) => getOrThrow(orderId),
-      decide: reserveWithFee,
-      write: ({ update }, patch) => update(orderId, patch),
+    const confirm = () => orders(async ({ getOrThrow, update }) => {
+      const order = await getOrThrow(orderId);
+      return update(order.id, reserveWithFee(order));
     });
-    expect(reserved).toMatchObject({ status: "RESERVED", amount: estimate });
-
-    // 予約済みなら decide が update の前に例外を投げる
-    await expect(
-      orders({
-        read: ({ getOrThrow }) => getOrThrow(orderId),
-        decide: reserveWithFee,
-        write: ({ update }, patch) => update(orderId, patch),
-      })
-    ).rejects.toThrow("Cannot reserve");
-  });
-
-  it("Motivation: read → decide → write", async () => {
-    const cast = kycast(ctx.db);
-    const reserved = await cast.table("orders")({
-      read: ({ getOrThrow }) => getOrThrow(orderId),
-      decide: reserve,
-      write: ({ update }, patch, order) => update(order.id, patch),
-    });
-    expect(reserved).toMatchObject({ status: "RESERVED", amount: 1100 });
+    expect(await confirm()).toMatchObject({ status: "RESERVED", amount: estimate });
+    await expect(confirm()).rejects.toThrow("Cannot reserve");
   });
 
   it("Fetch and transform", async () => {
@@ -108,10 +89,9 @@ describe.each(DIALECTS)("$name: README examples", ({ create }) => {
   it("Transactions", async () => {
     await ctx.db.transaction().execute(async (tx) => {
       const cast = kycast(tx);
-      const order = await cast.table("orders")({
-        read: ({ getOrThrow }) => getOrThrow(orderId),
-        decide: reserve,
-        write: ({ update }, patch) => update(orderId, patch),
+      const order = await cast.table("orders")(async ({ getOrThrow, update }) => {
+        const current = await getOrThrow(orderId);
+        return update(current.id, reserve(current));
       });
       await cast.table("orders")(({ create }) =>
         create({ id: `${order.id}-copy`, status: order.status, amount: order.amount })

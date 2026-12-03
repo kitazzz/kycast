@@ -1,6 +1,8 @@
 export { kycast } from "./kycast.js";
 export { kycastLogger } from "./logger.js";
 export { KycastInputError, RecordNotFoundError } from "./errors.js";
+export type { JoinEnv } from "./join.js";
+export type { Runner } from "./runner.js";
 export type {
   KycastLogError,
   KycastLogEvent,
@@ -9,7 +11,6 @@ export type {
 } from "./logger.js";
 export type {
   ColumnOf,
-  Flow,
   FilterCondition,
   FindOneOptions,
   FindOptions,
