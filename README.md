@@ -4,15 +4,17 @@ A thin [Kysely](https://kysely.dev/) wrapper that puts database I/O and business
 
 ## Motivation
 
-In a system built with domain-driven design (DDD), the domain model can become *anemic*: the order holds data, while the rule for shipping it is scattered across application services. If every service calls an order repository and a customer repository, even a test for “a credit hold blocks shipping” can end up mocking both.
+Suppose both the order screen and a batch job can release an order for shipping. If each reads the database and checks eligibility inline, a change to the shipping policy has to reach both callers.
 
-The shipping rule needs just two facts. Give it those facts in the language of shipping, and the same function can serve a single-order screen and a batch job.
+With kycast, one callback names the tables and gathers the inputs. A plain function owns the decision. This is the *functional core, imperative shell* pattern. You can use the same pattern with Kysely directly. kycast supplies typed CRUD helpers for the named tables, so the reads are visible together without a repository class for each table.
+
+An order can ship when its status is approved and the customer has no credit hold. Both callers can use the same rule:
 
 ```ts
-type ShippingFacts = { orderApproved: boolean; deliveryOnHold: boolean }
+type ShippingFacts = { orderStatus: string; creditHold: boolean }
 
-function canShip({ orderApproved, deliveryOnHold }: ShippingFacts) {
-  return orderApproved && !deliveryOnHold
+function canShip({ orderStatus, creditHold }: ShippingFacts) {
+  return orderStatus === "APPROVED" && !creditHold
 }
 ```
 
@@ -24,7 +26,7 @@ Name the tables together to get their typed CRUD helpers in one callback. Here t
 const facts = await cast.table("orders", "customers")(async ({ orders, customers }) => {
   const order = await orders.getOrThrow(orderId)
   const customer = await customers.getOrThrow(order.customerId)
-  return { orderApproved: order.status === "APPROVED", deliveryOnHold: customer.creditHold }
+  return { orderStatus: order.status, creditHold: customer.creditHold }
 })
 
 const allowed = canShip(facts)
@@ -33,12 +35,14 @@ const allowed = canShip(facts)
 These are two SQL statements. To fetch both sides in one SQL statement, use a [join helper](#joining-two-tables). To test the shipping policy, call the same function with plain values:
 
 ```ts
-expect(canShip({ orderApproved: true,  deliveryOnHold: false })).toBe(true)
-expect(canShip({ orderApproved: true,  deliveryOnHold: true  })).toBe(false)
-expect(canShip({ orderApproved: false, deliveryOnHold: false })).toBe(false)
+expect(canShip({ orderStatus: "APPROVED", creditHold: false })).toBe(true)
+expect(canShip({ orderStatus: "APPROVED", creditHold: true  })).toBe(false)
+expect(canShip({ orderStatus: "PENDING",  creditHold: false })).toBe(false)
 ```
 
-A database integration test can cover the order-to-customer lookup. The rule tests need neither a database nor repository mocks. If billing changes how it represents a credit hold, the mapping in the callback is the place to adapt it.
+A database integration test covers the lookup. If billing later represents a credit hold with a different field, translate it to `ShippingFacts.creditHold` at the boundary. In DDD terms, this keeps the shipping policy independent of the billing model.
+
+This example answers “can it ship?” using the values just read. To actually release the shipment, account for changes to **both** the order status and the customer's credit hold before committing. See [Concurrent requests](#concurrent-requests) and [Lock rows before updating them](#lock-rows-before-updating-them).
 
 ### Design principles
 
