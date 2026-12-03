@@ -4,9 +4,9 @@ A thin [Kysely](https://kysely.dev/) wrapper that puts database I/O and business
 
 ## Motivation
 
-Suppose both the order screen and a batch job can release an order for shipping. If each reads the database and checks eligibility inline, a change to the shipping policy has to reach both callers.
+Suppose an AI coding agent adds a “Ship order” button and a batch job that ships eligible orders. Both work for the example order. In review, you still need to answer two questions: *Which orders should ship?* and *Can the customer go on credit hold between the check and the update?* When queries, conditions and writes are scattered across handlers, you have to trace each path to answer either question.
 
-An order can ship when its status is approved and the customer has no credit hold. Both callers can use the same rule:
+With kycast, the server-side handler can name the tables it uses in one callback. Put the shipping policy in a plain function so a reviewer can check the rule from its inputs and expected results. The browser can share that function for a preview; the server reads the current records and checks again when it commits a shipment.
 
 ```ts
 type ShippingFacts = { orderStatus: string; creditHold: boolean }
@@ -16,7 +16,26 @@ function canShip({ orderStatus, creditHold }: ShippingFacts) {
 }
 ```
 
-In domain-driven design (DDD), you might express this rule as a shipping policy and load the aggregates through repositories. That works well when the aggregates enforce invariants of their own. In a CRUD application where each repository mostly forwards calls to one table, creating repositories and mapping rows into entities can take more code than the rule itself. kycast gives the use case typed table helpers for gathering facts and saving the outcome.
+### Test the shipping rule with plain values
+
+```ts
+expect(canShip({ orderStatus: "APPROVED", creditHold: false })).toBe(true)
+expect(canShip({ orderStatus: "APPROVED", creditHold: true  })).toBe(false)
+expect(canShip({ orderStatus: "PENDING",  creditHold: false })).toBe(false)
+```
+
+Ask the person who owns the shipping rule whether the expected results are right and which cases are missing. A database integration test can check that the handler reads the right customer and holds the locks through the update.
+
+### What to review in an AI-generated change
+
+| Where to look | What to check | Who checks it |
+| --- | --- | --- |
+| `canShip` and its examples | Do the expected outcomes match the shipping policy? | Reviewer and domain expert |
+| `table("orders", "customers")` and its callback | Are these the right tables and rows? Are both inputs locked when confirming? | Reviewer |
+| Typed table and column references, projected fields and outer joins | Does each referenced field exist on the inferred result? Has the caller handled a missing joined row? | TypeScript with strict null checks |
+| A table read requesting `forUpdate` | Was the helper created with a transaction? | kycast raises `KycastInputError` before sending SQL if it was not. |
+
+The callback gives reviewers a place to look for I/O. Its table list describes the helpers it supplies. A closure can still call an outer `db` or another service, so check for those calls in review. Teams that keep database imports in a dedicated module can also enforce that import boundary with an ESLint rule.
 
 ### Confirm a shipment while the decision is still valid
 
@@ -40,23 +59,15 @@ Each read issues a separate `SELECT ... FOR UPDATE`. Once acquired, each lock ho
 
 For a screen preview, omit the locks and call the same policy with the values you read. To fetch both tables in a single SQL statement, use a [join helper](#joining-two-tables). A left join returns `null` for the customer when there is no match.
 
-### Test the shipping rule with plain values
-
-```ts
-expect(canShip({ orderStatus: "APPROVED", creditHold: false })).toBe(true)
-expect(canShip({ orderStatus: "APPROVED", creditHold: true  })).toBe(false)
-expect(canShip({ orderStatus: "PENDING",  creditHold: false })).toBe(false)
-```
-
-Integration tests cover the order-to-customer lookup and lock behavior. Policy tests can cover each new shipping condition with plain values.
-
 ### Keep billing changes at the boundary
 
 If billing replaces its credit-hold flag with several review statuses, translate them into `ShippingFacts.creditHold` where the callback reads the customer. As long as the shipping rule stays the same, its function and tests can stay the same too. This translation serves the same purpose as an anti-corruption layer between bounded contexts in DDD.
 
 ### When kycast fits
 
-kycast fits applications where use cases work directly with tables and need a convenient way to read, make a decision and commit it safely. If your aggregate already controls the shipping transition and protects its invariants, keep that transition on the aggregate. You can use kycast inside its repository if the table helpers save work.
+In domain-driven design (DDD), a policy or domain service can express the same rule and use the same value-based tests. When aggregates protect invariants across state transitions, loading and saving them through repositories gives those rules a natural home.
+
+For table-oriented CRUD, repositories that mostly forward reads and copy fields into entities give a reviewer more generated code to inspect. kycast lets the handler gather the inputs and commit the decision directly, with typed helpers for each named table.
 
 ### Design principles
 
