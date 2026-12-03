@@ -96,11 +96,16 @@ export type OrderBy<DB, TTable extends keyof DB & string> = {
   direction?: OrderByDirection;
 };
 
+export interface ReadLockOptions {
+  /** Lock matching rows until the enclosing transaction ends (requires SELECT FOR UPDATE support). */
+  forUpdate?: boolean;
+}
+
 export type FindOptions<
   DB,
   TTable extends keyof DB & string,
   S extends readonly ColumnOf<DB, TTable>[] = readonly ColumnOf<DB, TTable>[],
-> = {
+> = ReadLockOptions & {
   condition?: FilterCondition<DB, TTable>;
   orderBy?: OrderBy<DB, TTable>[];
   limit?: number;
@@ -111,7 +116,7 @@ export type FindOneOptions<
   DB,
   TTable extends keyof DB & string,
   S extends readonly ColumnOf<DB, TTable>[] = readonly ColumnOf<DB, TTable>[],
-> = {
+> = ReadLockOptions & {
   condition: FilterCondition<DB, TTable>;
   /** 省略すると順序は保証されない。最新行が必要なら明示する */
   orderBy?: OrderBy<DB, TTable>[];
@@ -138,9 +143,9 @@ export type UpsertOptions<
 /** cast.table() の queryFn に渡される環境 */
 export interface TableEnv<DB, TTable extends IdTable<DB>> {
   /** 存在しなければ null */
-  get(id: string): Promise<Row<DB, TTable> | null>;
+  get(id: string, options?: ReadLockOptions): Promise<Row<DB, TTable> | null>;
   /** 存在しなければ RecordNotFoundError（NoResultError のサブクラス） */
-  getOrThrow(id: string): Promise<Row<DB, TTable>>;
+  getOrThrow(id: string, options?: ReadLockOptions): Promise<Row<DB, TTable>>;
   find<const S extends readonly ColumnOf<DB, TTable>[] = never>(
     options?: FindOptions<DB, TTable, S>
   ): Promise<PickedRow<DB, TTable, S>[]>;

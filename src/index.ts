@@ -21,6 +21,7 @@ export type {
   OrderByDirection,
   PickedRow,
   QueryEnv,
+  ReadLockOptions,
   Row,
   Step,
   TableEnv,

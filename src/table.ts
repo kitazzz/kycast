@@ -1,7 +1,7 @@
 import type { QueryNode } from "kysely";
 import { KycastInputError, RecordNotFoundError } from "./errors.js";
 import { runner, type Runner } from "./runner.js";
-import type { IdTable, KyselyDb, TableEnv } from "./types.js";
+import type { IdTable, KyselyDb, ReadLockOptions, TableEnv } from "./types.js";
 
 const BULK_UPSERT_CHUNK_SIZE = 500;
 
@@ -13,7 +13,7 @@ const tableCache = new WeakMap<object, Map<string, unknown>>();
 const tailorTableCache = new WeakMap<object, Map<string, unknown>>();
 
 /** 実装側で受け取るオプション（型安全性は TableEnv の公開シグネチャで担保する） */
-type AnyOptions = {
+type AnyOptions = ReadLockOptions & {
   condition?: any;
   orderBy?: readonly { column: string; direction?: "asc" | "desc" }[];
   limit?: number;
@@ -67,6 +67,14 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
   }
 
   const k = db as any;
+  function selectRows(options?: ReadLockOptions) {
+    const query = k.selectFrom(tableName);
+    if (!options?.forUpdate) return query;
+    if (!db.isTransaction) {
+      throw new KycastInputError("forUpdate requires a transaction. Use kycast(tx) inside db.transaction().execute().");
+    }
+    return query.forUpdate();
+  }
   const notFound = (id: string) => (node: QueryNode) =>
     new RecordNotFoundError(tableName, id, node);
   const withReturning = (query: any, returning?: readonly string[]) =>
@@ -81,21 +89,20 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
 
   // 実装は動的。公開型は TableEnv<DB, TTable> で付ける
   const env: Record<keyof TableEnv<DB, TTable>, (...args: any[]) => Promise<any>> = {
-    async get(id: string) {
-      const row = await k.selectFrom(tableName).selectAll().where("id", "=", id).executeTakeFirst();
+    async get(id: string, options?: ReadLockOptions) {
+      const row = await selectRows(options).selectAll().where("id", "=", id).executeTakeFirst();
       return row ?? null;
     },
 
-    async getOrThrow(id: string) {
-      return k
-        .selectFrom(tableName)
+    async getOrThrow(id: string, options?: ReadLockOptions) {
+      return selectRows(options)
         .selectAll()
         .where("id", "=", id)
         .executeTakeFirstOrThrow(notFound(id));
     },
 
     async find(options?: AnyOptions) {
-      let query = k.selectFrom(tableName);
+      let query = selectRows(options);
       query = options?.select ? query.select(options.select) : query.selectAll();
       if (options?.condition) query = query.where(options.condition);
       query = withOrderBy(query, options?.orderBy);
@@ -103,8 +110,9 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
       return query.execute();
     },
 
-    async findOne({ condition, orderBy, select }: AnyOptions) {
-      let query = k.selectFrom(tableName);
+    async findOne(options: AnyOptions) {
+      const { condition, orderBy, select } = options;
+      let query = selectRows(options);
       query = select ? query.select(select) : query.selectAll();
       query = withOrderBy(query.where(condition), orderBy).limit(1);
       return (await query.executeTakeFirst()) ?? null;

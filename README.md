@@ -252,6 +252,21 @@ const rows = await cast.query(({ selectFrom }) =>
 
 Available in the environment: `selectFrom`, `insertInto`, `updateTable`, `deleteFrom`.
 
+### Lock rows before updating them
+
+On PostgreSQL and TailorDB, pass `{ forUpdate: true }` to a table read inside a transaction. The read issues `SELECT ... FOR UPDATE`. A competing update of the same row waits until the transaction commits or rolls back.
+
+```ts
+await db.transaction().execute(async (tx) => {
+  const orders = kycast(tx).table("orders")
+  const order = await orders(({ getOrThrow }) => getOrThrow(orderId, { forUpdate: true }))
+  const patch = reserve(order)
+  return orders(({ update }) => update(order.id, patch))
+})
+```
+
+`get` and `getOrThrow` take the option after the ID. For `find` and `findOne`, include it alongside `condition`, `select`, or `orderBy`. A locking read outside a transaction raises `KycastInputError`. SQLite does not support this SQL clause. With `cast.query()`, use Kysely’s native `.forUpdate()` on the select builder.
+
 ### Transactions
 
 kycast does not manage transactions. Create one and pass it to `kycast()`.
@@ -315,8 +330,8 @@ Returns a function that accepts a query callback and optional steps.
 
 | Method | Signature |
 |--------|-----------|
-| `get` | `(id) => Promise<Row \| null>` |
-| `getOrThrow` | `(id) => Promise<Row>` |
+| `get` | `(id, options?) => Promise<Row \| null>` |
+| `getOrThrow` | `(id, options?) => Promise<Row>` |
 | `find` | `(options?) => Promise<Row[]>` |
 | `findOne` | `(options) => Promise<Row \| null>` |
 | `create` | `(input, { returning? }?) => Promise<Row>` |
