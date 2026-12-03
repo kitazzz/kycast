@@ -57,7 +57,7 @@ pnpm add github:kitazzz/kycast kysely
 
 ```yaml
 allowBuilds:
-  "kycast@<the spec pnpm prints, pinned to a commit>": true
+  "kycast@https://codeload.github.com/kitazzz/kycast/tar.gz/<commit sha>": true
 ```
 
 The entry names a specific commit, so update it whenever you move kycast to another commit. Verified with pnpm 10.5.2 (no allowlist needed) and 12.21.0 (allowlist needed); other package managers have not been tested.
