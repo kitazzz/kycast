@@ -4,31 +4,41 @@ A thin [Kysely](https://kysely.dev/) wrapper that puts database I/O and business
 
 ## Motivation
 
-Suppose confirming an order adds a 10% reservation fee. A customer can preview the amount before confirming. Both operations use the same pricing rule, but only confirmation should update the order.
+In a system built with domain-driven design (DDD), the domain model can become *anemic*: the order holds data, while the rule for shipping it is scattered across application services. If every service calls an order repository and a customer repository, even a test for “a credit hold blocks shipping” can end up mocking both.
+
+The shipping rule needs just two facts. Give it those facts in the language of shipping, and the same function can serve a single-order screen and a batch job.
 
 ```ts
-const orders = cast.table("orders")
-const reservationAmount = (amount: number) => Math.round(amount * 1.1)
+type ShippingFacts = { orderApproved: boolean; deliveryOnHold: boolean }
 
-// Preview: read the amount and return an estimate to the caller.
-const estimate = await orders(
-  async ({ getOrThrow }) => (await getOrThrow(orderId)).amount,
-  [reservationAmount],
-)
-
-// Confirm: decide what to save, then pass that decision to update().
-function reserve(order: Order) {
-  if (order.status !== "PENDING") throw new Error("Cannot reserve")
-  return { status: "RESERVED", amount: reservationAmount(order.amount) }
+function canShip({ orderApproved, deliveryOnHold }: ShippingFacts) {
+  return orderApproved && !deliveryOnHold
 }
-
-const reserved = await orders(async ({ getOrThrow, update }) => {
-  const order = await getOrThrow(orderId)
-  return update(order.id, reserve(order))
-})
 ```
 
-In the preview, the final step's return value becomes `estimate`. For confirmation, the same rule runs inside `reserve`, an ordinary function you can test with an order object. If it throws, the callback stops before calling `update`. For orders that can change between the read and the write, see [Concurrent requests](#concurrent-requests).
+### Reading from multiple tables
+
+Name the tables together to get their typed CRUD helpers in one callback. Here the first SELECT finds the order. The second uses its customer ID to look up the credit hold. The callback translates both records into the facts the shipping rule needs.
+
+```ts
+const facts = await cast.table("orders", "customers")(async ({ orders, customers }) => {
+  const order = await orders.getOrThrow(orderId)
+  const customer = await customers.getOrThrow(order.customerId)
+  return { orderApproved: order.status === "APPROVED", deliveryOnHold: customer.creditHold }
+})
+
+const allowed = canShip(facts)
+```
+
+These are two SQL statements. To fetch both sides in one SQL statement, use a [join helper](#joining-two-tables). To test the shipping policy, call the same function with plain values:
+
+```ts
+expect(canShip({ orderApproved: true,  deliveryOnHold: false })).toBe(true)
+expect(canShip({ orderApproved: true,  deliveryOnHold: true  })).toBe(false)
+expect(canShip({ orderApproved: false, deliveryOnHold: false })).toBe(false)
+```
+
+A database integration test can cover the order-to-customer lookup. The rule tests need neither a database nor repository mocks. If billing changes how it represents a credit hold, the mapping in the callback is the place to adapt it.
 
 ### Design principles
 
@@ -112,6 +122,34 @@ The local integration tests exercise the official TailorDB Kysely dialect with a
 | Run a database operation, such as fetching one order | `orders(queryFn)` | The value returned by `queryFn` |
 | Transform a query result, such as calculating a price preview | `orders(queryFn, [step1, step2])` | Each step receives the previous value. The caller receives the last one. |
 
+### Previewing and saving an order
+
+Suppose confirming an order adds a 10% reservation fee. A customer can preview the amount before confirming. Both operations use the same pricing rule, but only confirmation should update the order.
+
+```ts
+const orders = cast.table("orders")
+const reservationAmount = (amount: number) => Math.round(amount * 1.1)
+
+// Preview: read the amount and return an estimate to the caller.
+const estimate = await orders(
+  async ({ getOrThrow }) => (await getOrThrow(orderId)).amount,
+  [reservationAmount],
+)
+
+// Confirm: decide what to save, then pass that decision to update().
+function reserve(order: Order) {
+  if (order.status !== "PENDING") throw new Error("Cannot reserve")
+  return { status: "RESERVED", amount: reservationAmount(order.amount) }
+}
+
+const reserved = await orders(async ({ getOrThrow, update }) => {
+  const order = await getOrThrow(orderId)
+  return update(order.id, reserve(order))
+})
+```
+
+In the preview, the final step's return value becomes `estimate`. For confirmation, the same rule runs inside `reserve`, an ordinary function you can test with an order object. If it throws, the callback stops before calling `update`. For orders that can change between the read and the write, see [Concurrent requests](#concurrent-requests).
+
 ### Concurrent requests
 
 Another request can change the row between `read` and `write`: two reservations can both read `PENDING`, or someone can change `amount` that `reserve` used to compute the new total. Make the write conditional on **every column the decision used**, and treat "0 rows updated" as a conflict. `cast.query()` provides the query builder for conditional updates:
@@ -152,19 +190,6 @@ Each step has the type `Step<T> = (value: T) => T | Promise<T>`, so every step r
 ```ts
 const order = await cast.table("orders")(({ getOrThrow }) => getOrThrow(orderId))
 const view = { ...order, displayName: `Order #${order.id}` }
-```
-
-### Reading from multiple tables
-
-Use `table("orders", "customers")` for separate queries. Each named helper works like its single-table counterpart. A later read can use the result of an earlier one.
-
-```ts
-const facts = await cast.table("orders", "customers")(async ({ orders, customers }) => {
-  const order = await orders.getOrThrow(orderId)
-  const customer = await customers.getOrThrow(order.customerId)
-  return { approved: order.approved, creditHold: customer.creditHold }
-})
-const allowed = canShip(facts)
 ```
 
 ### Joining two tables
