@@ -155,7 +155,15 @@ console.log("ok");
         );
       }
     }
-    run(join(dir, "node_modules", ".bin", "tsc"), ["-p", "."], dir);
+    try {
+      run(join(dir, "node_modules", ".bin", "tsc"), ["-p", "."], dir);
+    } catch (error) {
+      // Show how kycast was installed and built; the cause is usually there, not in tsc
+      console.error(`--- ${kind}: pnpm add output ---\n${result.output}\n--- end ---`);
+      const dist = join(dir, "node_modules", "kycast", "dist");
+      console.error(`--- ${kind}: ${dist} ---\n${run("ls", ["-la", dist], dir)}`);
+      throw error;
+    }
     const out = run("node", [join(dir, "out", "index.js")], dir).trim();
     if (out !== "ok") throw new Error(`${kind} consumer printed: ${out}`);
 
