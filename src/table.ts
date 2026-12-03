@@ -1,7 +1,7 @@
 import type { QueryNode } from "kysely";
 import { KycastInputError, RecordNotFoundError } from "./errors.js";
-import { runFlow } from "./flow.js";
-import type { Flow, IdTable, KyselyDb, Step, TableEnv } from "./types.js";
+import { runner, type Runner } from "./runner.js";
+import type { IdTable, KyselyDb, TableEnv } from "./types.js";
 
 const BULK_UPSERT_CHUNK_SIZE = 500;
 
@@ -10,6 +10,7 @@ const BULK_UPSERT_CHUNK_SIZE = 500;
  * 同じ db インスタンス + テーブル名なら同じ TableEnv インスタンスを返す
  */
 const tableCache = new WeakMap<object, Map<string, unknown>>();
+const tailorTableCache = new WeakMap<object, Map<string, unknown>>();
 
 /** 実装側で受け取るオプション（型安全性は TableEnv の公開シグネチャで担保する） */
 type AnyOptions = {
@@ -44,16 +45,26 @@ function updateColumns(
 
 export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
   db: KyselyDb<DB>,
-  tableName: TTable
+  tableName: TTable,
+  tailorDB = false
 ): TableEnv<DB, TTable> {
-  let dbCache = tableCache.get(db as object);
+  const cache = tailorDB ? tailorTableCache : tableCache;
+  let dbCache = cache.get(db as object);
   if (!dbCache) {
     dbCache = new Map();
-    tableCache.set(db as object, dbCache);
+    cache.set(db as object, dbCache);
   }
 
   const cached = dbCache.get(tableName);
   if (cached) return cached as TableEnv<DB, TTable>;
+
+  function conflictTarget(options?: AnyOptions) {
+    const columns = options?.conflictColumns ?? ["id"];
+    if (tailorDB && columns.length !== 1) {
+      throw new KycastInputError("TailorDB upserts require one conflict column (id or a unique field).");
+    }
+    return columns;
+  }
 
   const k = db as any;
   const notFound = (id: string) => (node: QueryNode) =>
@@ -110,7 +121,7 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
     },
 
     async upsert(input: object, options?: AnyOptions) {
-      const conflictColumns = options?.conflictColumns ?? ["id"];
+      const conflictColumns = conflictTarget(options);
       const values = definedColumns(input);
       const columns = updateColumns("upsert", tableName, Object.keys(values), conflictColumns);
       const updateSet = Object.fromEntries(columns.map((c) => [c, values[c]]));
@@ -124,7 +135,7 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
     async bulkUpsert(inputs: readonly object[], options?: AnyOptions) {
       if (inputs.length === 0) return [];
 
-      const conflictColumns = options?.conflictColumns ?? ["id"];
+      const conflictColumns = conflictTarget(options);
       const rows = inputs.map(definedColumns);
 
       // 行ごとに列が違うと、列のない行は既定値・NULL で既存行を上書きしてしまう
@@ -164,18 +175,27 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
   return env as unknown as TableEnv<DB, TTable>;
 }
 
-export function createTable<DB>(db: KyselyDb<DB>) {
-  return function table<TTable extends IdTable<DB>>(tableName: TTable) {
-    /** 取得 → 変換。steps はクエリ実行後の結果変換として順に適用される */
-    function run<T>(
-      queryFn: (env: TableEnv<DB, TTable>) => Promise<T>,
-      steps?: Step<T>[]
-    ): Promise<T>;
-    /** 読み込み → 判定 → 保存。decide が例外を投げれば write は実行されない */
-    function run<R, P, W>(flow: Flow<TableEnv<DB, TTable>, R, P, W>): Promise<W>;
-    function run(def: any, steps?: Step<any>[]): Promise<unknown> {
-      return runFlow(getOrCreateTableEnv(db, tableName), def, steps);
-    }
-    return run;
-  };
+/** 1つの名前（ユニオンなら選択肢ごと）を { 名前: TableEnv } に分配する */
+export type OneTableEnv<DB, Name> = Name extends IdTable<DB> ? { [K in Name]: TableEnv<DB, K> } : never;
+
+/**
+ * table("orders", flag ? "customers" : "suppliers") のように名前がユニオンでも、
+ * 実行時に渡りうる組み合わせごとの env のユニオンにする。
+ * 選ばれなかったテーブルは型に現れず、利用側は `"customers" in env` で絞り込む。
+ */
+export type TableEnvs<DB, Names extends readonly unknown[]> = Names extends readonly [infer Head, ...infer Rest]
+  ? OneTableEnv<DB, Head> & TableEnvs<DB, Rest>
+  : unknown;
+
+export function createTable<DB>(db: KyselyDb<DB>, tailorDB = false) {
+  function table<T extends IdTable<DB>>(name: T): Runner<TableEnv<DB, T>>;
+  function table<const Names extends readonly [IdTable<DB>, IdTable<DB>, ...IdTable<DB>[]]>(
+    ...names: Names
+  ): Runner<TableEnvs<DB, Names>>;
+  function table(...names: IdTable<DB>[]): Runner<any> {
+    if (names.length === 0) throw new KycastInputError("table() requires at least one table name.");
+    if (names.length === 1) return runner(getOrCreateTableEnv(db, names[0], tailorDB));
+    return runner(Object.fromEntries(names.map(name => [name, getOrCreateTableEnv(db, name, tailorDB)])));
+  }
+  return table;
 }

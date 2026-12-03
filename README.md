@@ -22,19 +22,17 @@ function reserve(order: Order) {
   return { status: "RESERVED", amount: reservationAmount(order.amount) }
 }
 
-const reserved = await orders({
-  read: ({ getOrThrow }) => getOrThrow(orderId),
-  decide: reserve,
-  write: ({ update }, patch) => update(orderId, patch),
+const reserved = await orders(async ({ getOrThrow, update }) => {
+  const order = await getOrThrow(orderId)
+  return update(order.id, reserve(order))
 })
 ```
 
-In the preview, the final step's return value becomes `estimate`. In the confirmation, `decide` returns the patch that `write` saves, and `reserved` receives the updated database row. If the order is already reserved, `decide` throws before the update. For orders that can change between the read and the write, see [Concurrent requests](#concurrent-requests).
+In the preview, the final step's return value becomes `estimate`. For confirmation, the same rule runs inside `reserve`, an ordinary function you can test with an order object. If it throws, the callback stops before calling `update`. For orders that can change between the read and the write, see [Concurrent requests](#concurrent-requests).
 
 ### Design principles
 
-- **I/O lives in callbacks** — `read` and `write` (or `queryFn`) receive the database environment; `decide` and `steps` do not. Reviewers know where to look for side effects. This is a convention: a closure can still reach outside, so keep `decide` pure yourself.
-- **Decisions are synchronous** — `decide` must return a value, not a Promise. kycast rejects an async `decide` both at compile time and at runtime.
+- **Testable business rules** — Fetch the inputs in a database callback and pass them to ordinary functions. Test those functions with plain values.
 - **No magic** — kycast does not manage transactions, retries or locking. Bring your own transaction and pass it in.
 - **Two levels of access** — `cast.table()` for everyday CRUD; `cast.query()` as an escape hatch with the full Kysely query builder.
 - **Observable** — `kycastLogger()` records every query and every failed query in a structured format.
@@ -43,7 +41,16 @@ In the preview, the final step's return value becomes `estimate`. In the confirm
 
 - Kysely `>=0.28.0 <0.30.0` (peer dependency)
 - TypeScript 5.0 or later
-- `cast.table()` uses `RETURNING` and `ON CONFLICT`. It is tested on **SQLite** and **PostgreSQL** (via PGlite). MySQL is **not supported** by the Table API; `cast.query()` works with any Kysely dialect.
+
+## Supported databases
+
+| Database | Table and join helpers | Verification |
+| --- | --- | --- |
+| SQLite | CRUD and all four joins. Use SQLite 3.39+ for RIGHT and FULL joins. | SQLite through better-sqlite3 |
+| PostgreSQL | CRUD and all four joins | PostgreSQL through PGlite in-process. A standalone server connection via pg is outside the current test suite. |
+| TailorDB | CRUD and all four joins with an explicit projection. Upserts take one conflict column. | Official TailorDB dialect with a PGlite-backed client. Hosted SQL proxy and workspace permissions are unverified. |
+
+For TailorDB, see [connection setup and examples](#tailordb). Other Kysely dialects can use `cast.query()` with the SQL features their database supports. The Table API requires `RETURNING` and `ON CONFLICT` and does not support MySQL.
 
 ## Installation
 
@@ -77,6 +84,25 @@ const db = new Kysely<DB>({
 const cast = kycast(db)
 ```
 
+### TailorDB
+
+Inside a Tailor Platform Function, pass the typed Kysely instance from your SDK-generated `getDB` helper and select the TailorDB dialect rules. Use your project's generated module path, namespace and TailorDB type names.
+
+```ts
+import { getDB } from "../generated/tailordb"
+import { kycast } from "kycast"
+
+const db = getDB("tailordb")
+const cast = kycast(db, { dialect: "tailordb" })
+const rows = await cast.leftJoin("Order.customerId", "Customer.id")(({ find }) =>
+  find({ select: { Order: ["id"], Customer: ["name"] } })
+)
+```
+
+Table CRUD, multi-table reads and the four equality joins use the supplied Kysely connection. For transactions, pass the transaction to `kycast(tx, { dialect: "tailordb" })`. Join helpers require an explicit `select` so they can build the nested result without querying PostgreSQL catalogs. For `upsert` and `bulkUpsert`, specify a single conflict column: the ID (default) or a TailorDB unique field. The proxy enforces the caller’s permissions, including read permission for returned records. Queries passed to `cast.query()` must use the SQL subset supported by TailorDB. [TailorDB SQL reference](https://docs.tailor.tech/guides/function/accessing-tailordb.html)
+
+The local integration tests exercise the official TailorDB Kysely dialect with a PGlite-backed client implementing the Function runtime's query protocol. Hosted SQL proxy behavior and workspace permissions require a TailorDB workspace to verify.
+
 ## Usage
 
 `const orders = cast.table("orders")` synchronously returns a reusable function scoped to the orders table. Creating it runs no SQL. Use `await` when calling `orders(...)` to get the result.
@@ -85,47 +111,24 @@ const cast = kycast(db)
 | --- | --- | --- |
 | Run a database operation, such as fetching one order | `orders(queryFn)` | The value returned by `queryFn` |
 | Transform a query result, such as calculating a price preview | `orders(queryFn, [step1, step2])` | Each step receives the previous value. The caller receives the last one. |
-| Decide what to save based on the current order | `orders({ read, decide, write })` | `write` receives the decision. The caller receives the value returned by `write`. |
 
-### read → decide → write
+### Concurrent requests
 
-Use the object form when a write depends on what you read.
-
-```ts
-const reserved = await cast.table("orders")({
-  read:   ({ getOrThrow }) => getOrThrow(orderId),
-  decide: reserve,                                   // (order) => patch
-  write:  ({ update }, patch, order) => update(order.id, patch),
-})
-```
-
-- `read(env)` — load what the decision needs.
-- `decide(current)` — synchronous and pure. Throw to reject; return what to save.
-- `write(env, decision, current)` — persist the decision. Its return value is the result.
-
-The types of `current`, `decision` and the result are inferred separately.
-
-#### Concurrent requests
-
-Another request can change the row between `read` and `write`: two reservations can both read `PENDING`, or someone can change `amount` that `reserve` used to compute the new total. Make the write conditional on **every column the decision used**, and treat "0 rows updated" as a conflict. `cast.query()` accepts the same object form with the full query builder:
+Another request can change the row between `read` and `write`: two reservations can both read `PENDING`, or someone can change `amount` that `reserve` used to compute the new total. Make the write conditional on **every column the decision used**, and treat "0 rows updated" as a conflict. `cast.query()` provides the query builder for conditional updates:
 
 ```ts
-const reserved = await cast.query({
-  read: ({ selectFrom }) =>
-    selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirstOrThrow(),
-  decide: reserve,
-  write: async ({ updateTable }, patch, current) => {
-    const row = await updateTable("orders")
-      .set(patch)
-      .where("id", "=", orderId)
-      // still what decide() saw?
-      .where("status", "=", current.status)
-      .where("amount", "=", current.amount)
-      .returningAll()
-      .executeTakeFirst()
-    if (!row) throw new Error(`Order ${orderId} was changed by another request`)
-    return row
-  },
+const reserved = await cast.query(async ({ selectFrom, updateTable }) => {
+  const current = await selectFrom("orders").selectAll().where("id", "=", orderId).executeTakeFirstOrThrow()
+  const patch = reserve(current)
+  const row = await updateTable("orders")
+    .set(patch)
+    .where("id", "=", orderId)
+    .where("status", "=", current.status)
+    .where("amount", "=", current.amount)
+    .returningAll()
+    .executeTakeFirst()
+  if (!row) throw new Error(`Order ${orderId} was changed by another request`)
+  return row
 })
 ```
 
@@ -150,6 +153,46 @@ Each step has the type `Step<T> = (value: T) => T | Promise<T>`, so every step r
 const order = await cast.table("orders")(({ getOrThrow }) => getOrThrow(orderId))
 const view = { ...order, displayName: `Order #${order.id}` }
 ```
+
+### Reading from multiple tables
+
+Use `table("orders", "customers")` for separate queries. Each named helper works like its single-table counterpart. A later read can use the result of an earlier one.
+
+```ts
+const facts = await cast.table("orders", "customers")(async ({ orders, customers }) => {
+  const order = await orders.getOrThrow(orderId)
+  const customer = await customers.getOrThrow(order.customerId)
+  return { approved: order.approved, creditHold: customer.creditHold }
+})
+const allowed = canShip(facts)
+```
+
+### Joining two tables
+
+Pass the two columns to compare for equality. Both tables must have a string `id`, as in the Table API. Select the fields for each table separately to keep columns with the same name distinct.
+
+```ts
+const rows = await cast.leftJoin("orders.customerId", "customers.id")(
+  ({ find }) => find({ select: { orders: ["id", "status"], customers: ["id", "name"] } })
+)
+// Each row has { orders: { id, status }, customers: { id, name } | null }
+```
+
+| Method | Rows included | Missing side in the result |
+| --- | --- | --- |
+| `innerJoin` | Matching pairs | Both sides are present |
+| `leftJoin` | Matching pairs and unmatched left rows | Right side can be `null` |
+| `rightJoin` | Matching pairs and unmatched right rows | Left side can be `null` |
+| `fullJoin` | Matching pairs and unmatched rows from either table | Either side can be `null` |
+
+`rightJoin` and `fullJoin` need database support: MySQL has no `FULL JOIN`, and SQLite supports `RIGHT JOIN` and `FULL JOIN` only from 3.39. On those databases the query fails with a SQL error.
+
+An explicit `select` executes one joined query. Only the tables named in `select` appear in each result. Calling `find()` without `select` reads database column metadata once per `db` instance and returns all columns from both tables. It throws `KycastInputError` and asks for an explicit `select` when:
+
+- the Kysely instance has plugins (such as `CamelCasePlugin` or `WithSchemaPlugin`), because metadata uses database names, not the names the plugin maps to
+- a table name exists in several schemas; use a schema-qualified reference such as `"public.orders.id"` or an explicit `select`
+
+Metadata is cached per `db` instance, so restart the process (or create a new `Kysely`) after changing the schema at runtime. Use `cast.query()` for aliases, self-joins, composite conditions, or additional filters.
 
 ### Table API
 
@@ -217,10 +260,9 @@ kycast does not manage transactions. Create one and pass it to `kycast()`.
 await db.transaction().execute(async (tx) => {
   const cast = kycast(tx)
 
-  const order = await cast.table("orders")({
-    read:   ({ getOrThrow }) => getOrThrow(orderId),
-    decide: reserve,
-    write:  ({ update }, patch) => update(orderId, patch),
+  const order = await cast.table("orders")(async ({ getOrThrow, update }) => {
+    const current = await getOrThrow(orderId)
+    return update(current.id, reserve(current))
   })
 
   await cast.table("payments")(({ create }) =>
@@ -261,15 +303,14 @@ The log does not contain result rows, because Kysely's `log` hook does not recei
 
 ### `kycast(db)`
 
-`db` is a `Kysely<DB>` or a `Transaction<DB>`. Returns `{ table, query }`.
+`db` is a `Kysely<DB>` or a `Transaction<DB>`. Provides `table`, `query`, and the four [join helpers](#joining-two-tables).
 
 ### `cast.table(name)`
 
-Returns a function with two call forms:
+Returns a function that accepts a query callback and optional steps.
 
 ```ts
 (queryFn: (env: TableEnv) => Promise<T>, steps?: Step<T>[]) => Promise<T>
-({ read, decide, write }: Flow<TableEnv, R, P, W>) => Promise<W>
 ```
 
 | Method | Signature |
@@ -288,7 +329,7 @@ Returns a function with two call forms:
 
 ### `cast.query()`
 
-Same two call forms as `cast.table(name)`, with `QueryEnv` (`selectFrom`, `insertInto`, `updateTable`, `deleteFrom`) as the environment.
+Same callback and optional steps as `cast.table(name)`, with `QueryEnv` (`selectFrom`, `insertInto`, `updateTable`, `deleteFrom`) as the environment.
 
 ### `kycastLogger(fn?, options?)`
 

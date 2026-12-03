@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added TailorDB support with an SDK-generated Kysely connection and explicit join projections.
+
+- Removed the `{ read, decide, write }` overload and the exported `Flow` type. In a query callback, await the read, call your business function with its result, then pass its return value to the write.
+
 ## 0.2.0
 
 ### Added
