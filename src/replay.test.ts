@@ -1,0 +1,693 @@
+// 記録（record）と再生（replay）: 本番で記録した読み書きを使い、DB なしで同じ判断を再現する
+import { PGlite } from "@electric-sql/pglite";
+import { Kysely, NoResultError, type Selectable } from "kysely";
+import { PGliteDialect } from "kysely-pglite-dialect";
+import { afterAll, beforeAll, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+  KycastInputError,
+  KycastReplayError,
+  RecordNotFoundError,
+  kycast,
+  parseRecordings,
+  replay,
+  type Kycast,
+  type KycastRecording,
+  type KycastRecordOptions,
+} from "./index.js";
+import { decode, encode } from "./record.js";
+import { DIALECTS, type Order, type TestContext, type TestDB } from "./test-dialects.js";
+
+type OrderRow = Selectable<Order>;
+type Cast = Kycast<TestDB>;
+
+/**
+ * 記録を有効にして run を実行する。記録は本番ログと同じく JSON 文字列を経由させ、
+ * ログに書いて読み戻しても再生できることを確かめる。
+ */
+async function capture<DB>(
+  db: Kysely<DB>,
+  run: (cast: Kycast<DB>) => Promise<unknown>,
+  options: Omit<KycastRecordOptions, "write"> = {}
+) {
+  const lines: string[] = [];
+  const cast = kycast(db, { record: { ...options, write: (r) => void lines.push(JSON.stringify(r)) } });
+  const settled = await run(cast).then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error })
+  );
+  return { settled, recordings: parseRecordings(lines.join("\n")) };
+}
+
+/** 再生が食い違いで失敗することを確かめ、食い違いの一覧を返す */
+async function mismatches(promise: Promise<void>): Promise<string> {
+  const error = await promise.then(
+    () => undefined,
+    (e: unknown) => e
+  );
+  expect(error).toBeInstanceOf(KycastReplayError);
+  return (error as KycastReplayError).mismatches.join("\n");
+}
+
+function reserve(order: OrderRow) {
+  if (order.status !== "PENDING") throw new Error("Cannot reserve");
+  return { status: "RESERVED", amount: Math.round(order.amount * 1.1) };
+}
+
+const reserveOrder = (cast: Cast, id: string, rule = reserve) =>
+  cast.table("orders")(async ({ getOrThrow, update }) => {
+    const order = await getOrThrow(id);
+    return update(order.id, rule(order));
+  });
+
+/** 条件付き更新（cast.query 版）。checkAmount を外すと WHERE 句が変わる */
+const reserveOrderSafely = (cast: Cast, id: string, checkAmount = true) =>
+  cast.query(async ({ selectFrom, updateTable }) => {
+    const current = await selectFrom("orders").selectAll().where("id", "=", id).executeTakeFirstOrThrow();
+    let update = updateTable("orders")
+      .set(reserve(current))
+      .where("id", "=", id)
+      .where("status", "=", current.status);
+    if (checkAmount) update = update.where("amount", "=", current.amount);
+    const row = await update.returningAll().executeTakeFirst();
+    if (!row) throw new Error(`Order ${id} was changed by another request`);
+    return row;
+  });
+
+describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
+  let ctx: TestContext;
+
+  beforeAll(async () => {
+    ctx = await create();
+  });
+  afterAll(async () => {
+    await ctx.destroy();
+  });
+  beforeEach(async () => {
+    await ctx.reset();
+    await ctx.db
+      .insertInto("orders")
+      .values([
+        { id: "1", status: "PENDING", amount: 100, createdAt: "2024-01-01" },
+        { id: "2", status: "DONE", amount: 200, createdAt: "2024-01-02" },
+      ])
+      .execute();
+    await ctx.db.insertInto("tags").values({ id: "1", name: "rush" }).execute();
+    ctx.sqls.length = 0;
+  });
+
+  describe("Table API", () => {
+    it("読んだ行・書いた内容・結果を1回の呼び出しごとに記録する", async () => {
+      const { settled, recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "1"), {
+        name: "reserveOrder",
+        input: { id: "1" },
+      });
+
+      expect(settled).toMatchObject({ value: { id: "1", status: "RESERVED", amount: 110 } });
+      expect(recordings).toHaveLength(1);
+      expect(recordings[0]).toMatchObject({
+        kycast: "recording",
+        version: 1,
+        name: "reserveOrder",
+        input: { id: "1" },
+        scope: { kind: "table", tables: ["orders"] },
+        calls: [
+          {
+            table: "orders",
+            method: "getOrThrow",
+            args: ["1"],
+            result: { id: "1", status: "PENDING", amount: 100 },
+          },
+          {
+            table: "orders",
+            method: "update",
+            args: ["1", { status: "RESERVED", amount: 110 }],
+            result: { id: "1", status: "RESERVED", amount: 110 },
+          },
+        ],
+        outcome: { result: { id: "1", status: "RESERVED", amount: 110 } },
+      });
+      expect(recordings[0].durationMs).toBeGreaterThanOrEqual(0);
+    });
+
+    it("同じコードは DB に触れずに再生できる", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "1"));
+      ctx.sqls.length = 0;
+
+      await replay<TestDB>(recordings[0], (cast) => reserveOrder(cast, "1"));
+
+      expect(ctx.sqls).toEqual([]);
+    });
+
+    it("規則が変わって書き込む値が変わると、記録との差分を報告する", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "1"));
+      const withHigherFee = (order: OrderRow) => ({ ...reserve(order), amount: order.amount * 2 });
+
+      const report = await mismatches(
+        replay<TestDB>(recordings[0], (cast) => reserveOrder(cast, "1", withHigherFee))
+      );
+
+      expect(report).toContain("Write differs from the recording.");
+      expect(report).toContain('recorded: orders.update("1", {"status":"RESERVED","amount":110})');
+      expect(report).toContain('replayed: orders.update("1", {"status":"RESERVED","amount":200})');
+    });
+
+    it("記録では成功した判断が失敗するようになったら、エラーと行われなかった書き込みを報告する", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "1"));
+      const reject = (): never => {
+        throw new Error("Reservations are closed");
+      };
+
+      const report = await mismatches(
+        replay<TestDB>(recordings[0], (cast) => reserveOrder(cast, "1", reject))
+      );
+
+      expect(report).toContain("The callback failed, but the recorded run succeeded.");
+      expect(report).toContain("Error: Reservations are closed");
+      expect(report).toContain('Recorded write was not performed: orders.update("1"');
+    });
+
+    it("エラーで終わった記録は、同じエラーで終われば一致とみなす", async () => {
+      const { settled, recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "2"));
+      expect(settled).toMatchObject({ error: { message: "Cannot reserve" } });
+      expect(recordings[0].outcome).toEqual({ error: { name: "Error", message: "Cannot reserve" } });
+
+      await replay<TestDB>(recordings[0], (cast) => reserveOrder(cast, "2"));
+    });
+
+    it("記録では拒否した注文を受け付けるようになったら、記録にない書き込みとして報告する", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "2"));
+      const acceptAll = (order: OrderRow) => ({ status: "RESERVED", amount: order.amount });
+
+      const report = await mismatches(
+        replay<TestDB>(recordings[0], (cast) => reserveOrder(cast, "2", acceptAll))
+      );
+
+      expect(report).toContain('Unexpected write orders.update("2", {"status":"RESERVED","amount":200})');
+    });
+
+    it("記録されたエラーは元のクラスで再現される", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "999"));
+      expect(recordings[0].outcome).toMatchObject({
+        error: { name: "RecordNotFoundError", table: "orders", id: "999" },
+      });
+
+      let caught: unknown;
+      await replay<TestDB>(recordings[0], (cast) =>
+        reserveOrder(cast, "999").catch((error: unknown) => {
+          caught = error;
+          throw error;
+        })
+      );
+
+      expect(caught).toBeInstanceOf(RecordNotFoundError);
+      expect(caught).toMatchObject({ table: "orders", id: "999" });
+    });
+
+    it("記録にない読み取りは、記録された読み取りの一覧とともに報告する", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => reserveOrder(cast, "1"));
+
+      const report = await mismatches(replay<TestDB>(recordings[0], (cast) => reserveOrder(cast, "2")));
+
+      expect(report).toContain('No recorded result for the read orders.getOrThrow("2").');
+      expect(report).toContain('recorded reads: orders.getOrThrow("1")');
+    });
+
+    it("読み取りの順序を入れ替えても、結果と書き込みが同じなら一致する", async () => {
+      const summarize = (cast: Cast, tagFirst: boolean) =>
+        cast.table("orders", "tags")(async ({ orders, tags }) => {
+          const tag = tagFirst ? await tags.getOrThrow("1") : undefined;
+          const order = await orders.getOrThrow("1");
+          const name = (tag ?? (await tags.getOrThrow("1"))).name;
+          return orders.update(order.id, { status: name });
+        });
+      const { recordings } = await capture(ctx.db, (cast) => summarize(cast, false));
+      expect(recordings[0].scope).toEqual({ kind: "table", tables: ["orders", "tags"] });
+
+      await replay<TestDB>(recordings[0], (cast) => summarize(cast, true));
+    });
+
+    it("condition は SQL 断片として記録され、条件が変わると記録にない読み取りになる", async () => {
+      const list = (cast: Cast, status: string) =>
+        cast.table("orders")(({ find }) =>
+          find({
+            condition: (eb) => eb("status", "=", status),
+            orderBy: [{ column: "id" }],
+            select: ["id"],
+          })
+        );
+      const { recordings } = await capture(ctx.db, (cast) => list(cast, "PENDING"));
+      expect(recordings[0].calls[0]).toMatchObject({
+        method: "find",
+        args: [{ condition: { $sql: '"status" = $1', parameters: ["PENDING"] }, select: ["id"] }],
+        result: [{ id: "1" }],
+      });
+
+      await replay<TestDB>(recordings[0], (cast) => list(cast, "PENDING"));
+      const report = await mismatches(replay<TestDB>(recordings[0], (cast) => list(cast, "DONE")));
+      expect(report).toContain("No recorded result for the read orders.find(");
+    });
+
+    it("結果の値が変わると報告する", async () => {
+      const amountOf = (cast: Cast, scale: number) =>
+        cast.table("orders")(async ({ getOrThrow }) => (await getOrThrow("1")).amount * scale);
+      const { recordings } = await capture(ctx.db, (cast) => amountOf(cast, 1));
+
+      const report = await mismatches(replay<TestDB>(recordings[0], (cast) => amountOf(cast, 2)));
+
+      expect(report).toContain("Result differs from the recording.\n   recorded: 100\n   replayed: 200");
+    });
+
+    it("steps を通した後の値を結果として記録する", async () => {
+      const preview = (cast: Cast) =>
+        cast.table("orders")(async ({ getOrThrow }) => (await getOrThrow("1")).amount, [
+          (amount) => Math.round(amount * 1.1),
+        ]);
+      const { recordings } = await capture(ctx.db, preview);
+      expect(recordings[0].outcome).toEqual({ result: 110 });
+
+      await replay<TestDB>(recordings[0], preview);
+    });
+
+    it("トランザクション内の呼び出しも記録でき、複数の記録は順に再生する", async () => {
+      const copyOrder = async (cast: Cast) => {
+        const order = await reserveOrder(cast, "1");
+        await cast.table("tags")(({ create }) => create({ id: `order-${order.id}`, name: order.status }));
+      };
+      const lines: string[] = [];
+      await ctx.db.transaction().execute((tx) =>
+        copyOrder(kycast(tx, { record: { write: (r) => void lines.push(JSON.stringify(r)) } }))
+      );
+      const recordings = parseRecordings(lines.join("\n"));
+      expect(recordings.map((r) => r.scope)).toEqual([
+        { kind: "table", tables: ["orders"] },
+        { kind: "table", tables: ["tags"] },
+      ]);
+
+      await replay<TestDB>(recordings, copyOrder);
+
+      const partial = await mismatches(replay<TestDB>(recordings, (cast) => reserveOrder(cast, "1")));
+      expect(partial).toContain('Recorded invocation was not replayed: table("tags")');
+      const swapped = await mismatches(replay<TestDB>([...recordings].reverse(), copyOrder));
+      expect(swapped).toContain('recorded: table("tags")\n   replayed: table("orders")');
+    });
+  });
+
+  describe("cast.query()", () => {
+    it("発行したクエリと結果を記録し、DB なしで再生できる", async () => {
+      const { settled, recordings } = await capture(ctx.db, (cast) => reserveOrderSafely(cast, "1"));
+      expect(settled).toMatchObject({ value: { status: "RESERVED", amount: 110 } });
+      expect(recordings[0]).toMatchObject({
+        scope: { kind: "query" },
+        calls: [
+          { write: false, parameters: ["1"], result: { rows: [{ id: "1", status: "PENDING" }] } },
+          { write: true, result: { rows: [{ id: "1", status: "RESERVED", amount: 110 }] } },
+        ],
+      });
+      // 方言に依存しない表記で記録する（SQLite でも $1 形式）
+      expect(recordings[0].calls[0]).toMatchObject({ sql: 'select * from "orders" where "id" = $1' });
+      ctx.sqls.length = 0;
+
+      await replay<TestDB>(recordings[0], (cast) => reserveOrderSafely(cast, "1"));
+
+      expect(ctx.sqls).toEqual([]);
+    });
+
+    it("更新の WHERE 句が変わると、書き込みの差分として報告する", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => reserveOrderSafely(cast, "1"));
+
+      const report = await mismatches(
+        replay<TestDB>(recordings[0], (cast) => reserveOrderSafely(cast, "1", false))
+      );
+
+      expect(report).toContain("Write differs from the recording.");
+      expect(report).toContain('and "amount" = $5');
+    });
+
+    it("0 行更新による競合エラーも、同じ経路で再現される", async () => {
+      const conflicting = (cast: Cast) =>
+        cast.query(async ({ updateTable }) => {
+          const row = await updateTable("orders")
+            .set({ status: "RESERVED" })
+            .where("id", "=", "1")
+            .where("status", "=", "APPROVED")
+            .returningAll()
+            .executeTakeFirst();
+          if (!row) throw new Error("Order 1 was changed by another request");
+          return row;
+        });
+      const { recordings } = await capture(ctx.db, conflicting);
+      expect(recordings[0].outcome).toMatchObject({ error: { message: "Order 1 was changed by another request" } });
+
+      await replay<TestDB>(recordings[0], conflicting);
+    });
+
+    it("更新件数（bigint）と NoResultError を Kysely の振る舞いどおりに再現する", async () => {
+      const countAndMiss = (cast: Cast) =>
+        cast.query(async ({ selectFrom, updateTable }) => {
+          const updated = await updateTable("orders").set({ status: "HELD" }).where("id", "=", "1").executeTakeFirst();
+          expect(typeof updated.numUpdatedRows).toBe("bigint");
+          if (updated.numUpdatedRows !== 1n) throw new Error("Expected one updated row");
+          return selectFrom("orders").selectAll().where("id", "=", "missing").executeTakeFirstOrThrow();
+        });
+      const { settled, recordings } = await capture(ctx.db, countAndMiss);
+      expect((settled as { error: unknown }).error).toBeInstanceOf(NoResultError);
+
+      let caught: unknown;
+      await replay<TestDB>(recordings[0], (cast) =>
+        countAndMiss(cast).catch((error: unknown) => {
+          caught = error;
+          throw error;
+        })
+      );
+      expect(caught).toBeInstanceOf(NoResultError);
+    });
+
+    it("コールバックを終わらせた DB エラーを記録し、再生でも同じエラーで終わる", async () => {
+      const duplicate = (cast: Cast) =>
+        cast.query(({ insertInto }) =>
+          insertInto("orders").values({ id: "1", status: "PENDING", amount: 1 }).execute()
+        );
+      const { settled, recordings } = await capture(ctx.db, duplicate);
+      const original = (settled as { error: Error }).error;
+      expect(original).toBeInstanceOf(Error);
+      expect(recordings[0].calls).toHaveLength(1);
+      expect(recordings[0].calls[0].error).toMatchObject({ message: original.message });
+      expect(recordings[0].outcome).toMatchObject({ error: { message: original.message } });
+
+      await replay<TestDB>(recordings[0], duplicate);
+    });
+
+    it("トランザクション内のクエリも記録できる", async () => {
+      const lines: string[] = [];
+      await ctx.db.transaction().execute((tx) =>
+        reserveOrderSafely(kycast(tx, { record: { write: (r) => void lines.push(JSON.stringify(r)) } }), "1")
+      );
+      const [recording] = parseRecordings(lines.join("\n"));
+      expect(recording.calls).toHaveLength(2);
+      expect(await ctx.db.selectFrom("orders").select("status").where("id", "=", "1").executeTakeFirstOrThrow())
+        .toEqual({ status: "RESERVED" });
+
+      await replay<TestDB>(recording, (cast) => reserveOrderSafely(cast, "1"));
+    });
+  });
+
+  describe("JOIN ヘルパー", () => {
+    const tagged = (cast: Cast, columns: readonly ("id" | "name")[] = ["name"]) =>
+      cast.leftJoin("orders.id", "tags.id")(async ({ find }) => {
+        const rows = await find({ select: { orders: ["id"], tags: columns } });
+        return rows.filter((row) => row.tags !== null).map((row) => row.orders.id);
+      });
+
+    it("結合した行を記録し、再生できる", async () => {
+      const { settled, recordings } = await capture(ctx.db, (cast) => tagged(cast));
+      expect(settled).toEqual({ value: ["1"] });
+      expect(recordings[0]).toMatchObject({
+        scope: { kind: "leftJoin", on: ["orders.id", "tags.id"] },
+        calls: [{ method: "find", args: [{ select: { orders: ["id"], tags: ["name"] } }] }],
+      });
+      expect(recordings[0].calls[0]).not.toHaveProperty("table");
+      expect((recordings[0].calls[0] as { result: unknown[] }).result).toContainEqual({
+        orders: { id: "2" },
+        tags: null,
+      });
+
+      await replay<TestDB>(recordings[0], (cast) => tagged(cast));
+    });
+
+    it("select が変わると記録にない読み取りになり、結合の種類が変わると呼び出しの差分になる", async () => {
+      const { recordings } = await capture(ctx.db, (cast) => tagged(cast));
+
+      const projection = await mismatches(replay<TestDB>(recordings[0], (cast) => tagged(cast, ["id", "name"])));
+      expect(projection).toContain("No recorded result for the read find(");
+
+      const kind = await mismatches(
+        replay<TestDB>(recordings[0], (cast) =>
+          cast.innerJoin("orders.id", "tags.id")(({ find }) => find({ select: { orders: ["id"] } }))
+        )
+      );
+      expect(kind).toContain('recorded: leftJoin("orders.id", "tags.id")\n   replayed: innerJoin("orders.id", "tags.id")');
+    });
+  });
+
+  describe("記録の安全性", () => {
+    it("送り先が例外を投げても reject しても、DB 操作の結果は変わらない", async () => {
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        for (const write of [
+          () => {
+            throw new Error("sink is down");
+          },
+          () => Promise.reject(new Error("sink rejected")),
+        ]) {
+          const result = await reserveOrder(kycast(ctx.db, { record: { write } }), "1");
+          expect(result).toMatchObject({ status: "RESERVED" });
+          await ctx.db.updateTable("orders").set({ status: "PENDING", amount: 100 }).where("id", "=", "1").execute();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(errors).toHaveBeenCalledTimes(2);
+        expect(errors.mock.calls[0][0]).toBe("[kycast] recorder failed:");
+      } finally {
+        errors.mockRestore();
+      }
+    });
+
+    it("既定では標準出力に JSON を1行で書き、parseRecordings がログから拾える", async () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await reserveOrder(kycast(ctx.db, { record: { name: "reserveOrder", input: { id: "1" } } }), "1");
+        expect(log).toHaveBeenCalledTimes(1);
+        const line = log.mock.calls[0][0] as string;
+        expect(line).not.toContain("\n");
+
+        const recordings = parseRecordings(
+          ["2024-01-01 server started", '{"level":"info","msg":"other log"}', line, "{not json", ""].join("\n")
+        );
+        expect(recordings).toHaveLength(1);
+        const input = recordings[0].input as { id: string };
+        await replay<TestDB>(recordings[0], (cast) => reserveOrder(cast, input.id));
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it("record を指定しなければ記録しない", async () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        await reserveOrder(kycast(ctx.db), "1");
+        expect(log).not.toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+      }
+    });
+  });
+});
+
+describe("replay() の入力と型", () => {
+  it("記録でない値は KycastInputError で拒否する", async () => {
+    const run = () => undefined;
+    await expect(replay({ kycast: "other" } as unknown as KycastRecording, run)).rejects.toThrow(KycastInputError);
+    await expect(replay([], run)).rejects.toThrow(KycastInputError);
+  });
+
+  it("run が記録と無関係な例外を投げたら、その例外をそのまま伝える", async () => {
+    const recording: KycastRecording = {
+      kycast: "recording",
+      version: 1,
+      scope: { kind: "table", tables: ["orders"] },
+      calls: [{ table: "orders", method: "get", args: ["1"], result: null }],
+      outcome: { result: null },
+      durationMs: 0,
+    };
+
+    await expect(
+      replay<TestDB>(recording, async (cast) => {
+        await cast.table("orders")(({ get }) => get("1"));
+        throw new TypeError("bug after the callback");
+      })
+    ).rejects.toThrow(TypeError);
+  });
+
+  it("同じ読み取りを記録より多く繰り返すと、最後の記録を返し続ける", async () => {
+    const recording: KycastRecording = {
+      kycast: "recording",
+      version: 1,
+      scope: { kind: "table", tables: ["orders"] },
+      calls: [
+        { table: "orders", method: "get", args: ["1"], result: { id: "1", status: "PENDING" } },
+        { table: "orders", method: "get", args: ["1"], result: { id: "1", status: "RESERVED" } },
+      ],
+      outcome: { result: ["PENDING", "RESERVED", "RESERVED"] },
+      durationMs: 0,
+    };
+
+    await replay<TestDB>(recording, (cast) =>
+      cast.table("orders")(async ({ get }) => [
+        (await get("1"))?.status,
+        (await get("1"))?.status,
+        (await get("1"))?.status,
+      ])
+    );
+  });
+
+  it("kycast(db) の戻り値は Kycast<DB> で、replay のコールバックも同じ型を受け取る", () => {
+    const db = undefined as unknown as Kysely<TestDB>;
+    if (false as boolean) {
+      expectTypeOf(kycast(db)).toEqualTypeOf<Kycast<TestDB>>();
+      void replay<TestDB>({} as KycastRecording, (cast) => {
+        expectTypeOf(cast).toEqualTypeOf<Kycast<TestDB>>();
+      });
+    }
+  });
+
+  it("JSON で表せない値は、ログを経由しても元の値に戻る", () => {
+    const value = {
+      at: new Date("2024-01-02T03:04:05.678Z"),
+      count: 12345678901234567890n,
+      ratio: Number.NaN,
+      bytes: new Uint8Array([0, 15, 255]),
+      nested: [{ when: new Date(0), missing: undefined }, null],
+      looksTagged: { $date: "not a date" },
+    };
+
+    const restored = decode(JSON.parse(JSON.stringify(encode(value)))) as typeof value;
+
+    expect(restored.at).toEqual(value.at);
+    expect(restored.count).toBe(value.count);
+    expect(restored.ratio).toBeNaN();
+    expect(Array.from(restored.bytes)).toEqual([0, 15, 255]);
+    expect(restored.nested).toEqual([{ when: new Date(0) }, null]);
+    expect(restored.looksTagged).toEqual({ $date: "not a date" });
+  });
+});
+
+// README の出荷確定の例: 2行をロックして判定し、記録を使って判断を再生する
+describe("README: 出荷確定の記録と再生（PostgreSQL）", () => {
+  interface ShipDB {
+    orders: { id: string; customerId: string; status: string };
+    customers: { id: string; creditHold: boolean };
+  }
+  type ShippingFacts = { orderStatus: string; creditHold: boolean };
+
+  const canShip = ({ orderStatus, creditHold }: ShippingFacts) => orderStatus === "APPROVED" && !creditHold;
+
+  const confirmShipment = (cast: Kycast<ShipDB>, orderId: string, policy = canShip) =>
+    cast.table("orders", "customers")(async ({ orders, customers }) => {
+      const order = await orders.getOrThrow(orderId, { forUpdate: true });
+      const customer = await customers.getOrThrow(order.customerId, { forUpdate: true });
+
+      if (!policy({ orderStatus: order.status, creditHold: customer.creditHold })) {
+        throw new Error(`Order ${order.id} cannot ship`);
+      }
+      return orders.update(order.id, { status: "SHIPPED" });
+    });
+
+  let db: Kysely<ShipDB>;
+  const log: string[] = [];
+
+  beforeAll(async () => {
+    db = new Kysely<ShipDB>({ dialect: new PGliteDialect(new PGlite()) });
+    await db.schema.createTable("customers").addColumn("id", "text", (c) => c.primaryKey())
+      .addColumn("creditHold", "boolean", (c) => c.notNull()).execute();
+    await db.schema.createTable("orders").addColumn("id", "text", (c) => c.primaryKey())
+      .addColumn("customerId", "text", (c) => c.notNull()).addColumn("status", "text", (c) => c.notNull()).execute();
+    await db.insertInto("customers").values([{ id: "good", creditHold: false }, { id: "held", creditHold: true }]).execute();
+    await db.insertInto("orders").values([
+      { id: "o1", customerId: "good", status: "APPROVED" },
+      { id: "o2", customerId: "held", status: "APPROVED" },
+    ]).execute();
+
+    // 本番: 注文ごとにトランザクションを開き、判断を記録する
+    for (const orderId of ["o1", "o2"]) {
+      await db.transaction().execute((tx) =>
+        confirmShipment(
+          kycast(tx, {
+            record: { name: "confirmShipment", input: { orderId }, write: (r) => void log.push(JSON.stringify(r)) },
+          }),
+          orderId
+        )
+      ).catch(() => {});
+    }
+  });
+  afterAll(() => db.destroy());
+
+  const cases = () =>
+    parseRecordings(log.join("\n")).filter((recording) => recording.name === "confirmShipment");
+
+  it("出荷できた注文と、与信保留で拒否した注文の両方を記録する", () => {
+    expect(cases().map((r) => [r.input, "error" in r.outcome ? r.outcome.error.message : "shipped"])).toEqual([
+      [{ orderId: "o1" }, "shipped"],
+      [{ orderId: "o2" }, "Order o2 cannot ship"],
+    ]);
+    expect(cases()[0].calls[0]).toMatchObject({
+      table: "orders",
+      method: "getOrThrow",
+      args: ["o1", { forUpdate: true }],
+    });
+  });
+
+  it("同じ規則なら、記録した判断をすべて再現する", async () => {
+    for (const recording of cases()) {
+      const { orderId } = recording.input as { orderId: string };
+      await replay<ShipDB>(recording, (cast) => confirmShipment(cast, orderId));
+    }
+  });
+
+  it("与信保留の確認を外すと、本番では拒否した注文の出荷を検出する", async () => {
+    const ignoreCreditHold = ({ orderStatus }: ShippingFacts) => orderStatus === "APPROVED";
+    const [shipped, rejected] = cases();
+
+    await replay<ShipDB>(shipped, (cast) => confirmShipment(cast, "o1", ignoreCreditHold));
+    const report = await mismatches(
+      replay<ShipDB>(rejected, (cast) => confirmShipment(cast, "o2", ignoreCreditHold))
+    );
+
+    // README に載せているメッセージと同じ
+    expect(report).toBe(
+      'Unexpected write orders.update("o2", {"status":"SHIPPED"}): the recording has no further writes.\n' +
+        "   the recorded run ended with Error: Order o2 cannot ship"
+    );
+  });
+
+  it("README の記録例と同じ形で、拒否した注文を記録する", () => {
+    const { durationMs, ...rejected } = cases()[1];
+    expect(durationMs).toBeGreaterThanOrEqual(0);
+    expect(rejected).toEqual({
+      kycast: "recording",
+      version: 1,
+      name: "confirmShipment",
+      input: { orderId: "o2" },
+      scope: { kind: "table", tables: ["orders", "customers"] },
+      calls: [
+        {
+          table: "orders",
+          method: "getOrThrow",
+          args: ["o2", { forUpdate: true }],
+          result: { id: "o2", customerId: "held", status: "APPROVED" },
+        },
+        {
+          table: "customers",
+          method: "getOrThrow",
+          args: ["held", { forUpdate: true }],
+          result: { id: "held", creditHold: true },
+        },
+      ],
+      outcome: { error: { name: "Error", message: "Order o2 cannot ship" } },
+    });
+  });
+
+  it("ロックの指定を外すと、記録にない読み取りとして検出する", async () => {
+    const withoutLocks = (cast: Kycast<ShipDB>) =>
+      cast.table("orders", "customers")(async ({ orders, customers }) => {
+        const order = await orders.getOrThrow("o1");
+        await customers.getOrThrow(order.customerId);
+        return orders.update(order.id, { status: "SHIPPED" });
+      });
+
+    const error = await replay<ShipDB>(cases()[0], withoutLocks).then(() => undefined, (e: unknown) => e);
+
+    expect(error).toBeInstanceOf(KycastReplayError);
+    expect((error as Error).message).toContain('Replay of "confirmShipment" differs from the recording');
+    expect((error as Error).message).toContain('No recorded result for the read orders.getOrThrow("o1").');
+    expect((error as Error).message).toContain('recorded reads: orders.getOrThrow("o1", {"forUpdate":true})');
+  });
+});

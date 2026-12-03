@@ -1,6 +1,19 @@
 export { kycast } from "./kycast.js";
+export type { Kycast, KycastOptions } from "./kycast.js";
 export { kycastLogger } from "./logger.js";
-export { KycastInputError, RecordNotFoundError } from "./errors.js";
+export { KycastInputError, KycastReplayError, RecordNotFoundError } from "./errors.js";
+export { parseRecordings } from "./record.js";
+export type {
+  KycastRecordedCall,
+  KycastRecordedError,
+  KycastRecordedQuery,
+  KycastRecordedTableCall,
+  KycastRecorder,
+  KycastRecording,
+  KycastRecordingScope,
+  KycastRecordOptions,
+} from "./record.js";
+export { replay } from "./replay.js";
 export type { JoinEnv } from "./join.js";
 export type { Runner } from "./runner.js";
 export type {
@@ -21,6 +34,7 @@ export type {
   OrderByDirection,
   PickedRow,
   QueryEnv,
+  ReadLockOptions,
   Row,
   Step,
   TableEnv,

@@ -9,7 +9,7 @@ const ORDERS = [
   { id: "2", status: "DONE", amount: 200, createdAt: "2024-01-02" },
 ];
 
-describe.each(DIALECTS)("$name", ({ create }) => {
+describe.each(DIALECTS)("$name", ({ create, name }) => {
   let ctx: TestContext;
 
   beforeAll(async () => {
@@ -26,6 +26,31 @@ describe.each(DIALECTS)("$name", ({ create }) => {
 
   const cast = () => kycast(ctx.db);
   const allOrders = () => ctx.db.selectFrom("orders").selectAll().orderBy("id").execute();
+
+  it("rejects locking reads outside a transaction before executing SQL", async () => {
+    await expect(cast().table("orders")(({ get }) => get("1", { forUpdate: true })))
+      .rejects.toBeInstanceOf(KycastInputError);
+    expect(ctx.sqls).toEqual([]);
+  });
+
+  it("applies FOR UPDATE to each requested read inside the transaction", async () => {
+    const run = ctx.db.transaction().execute(async tx => {
+      const orders = kycast(tx).table("orders");
+      await orders(async ({ get, getOrThrow, find, findOne }) => {
+        expect(await get("missing", { forUpdate: true })).toBeNull();
+        expect((await getOrThrow("1", { forUpdate: true })).status).toBe("PENDING");
+        const [row] = await find({ select: ["id"], limit: 1, forUpdate: true });
+        expectTypeOf(row).toEqualTypeOf<{ id: string }>();
+        expect(await findOne({ condition: eb => eb("id", "=", row.id), forUpdate: true })).toMatchObject(row);
+      });
+    });
+    if (name === "SQLite") {
+      await expect(run).rejects.toThrow(/syntax error/i);
+    } else {
+      await run;
+      expect(ctx.sqls.filter(sql => /for update$/i.test(sql))).toHaveLength(4);
+    }
+  });
 
   describe("cast.query()", () => {
     it("selectFrom でレコードを取得できる", async () => {

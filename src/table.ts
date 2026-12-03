@@ -1,7 +1,8 @@
 import type { QueryNode } from "kysely";
 import { KycastInputError, RecordNotFoundError } from "./errors.js";
-import { runner, type Runner } from "./runner.js";
-import type { IdTable, KyselyDb, TableEnv } from "./types.js";
+import { recordSession, trackCalls, type KycastRecordOptions } from "./record.js";
+import { runner, sessionRunner, type Runner } from "./runner.js";
+import type { IdTable, KyselyDb, ReadLockOptions, TableEnv } from "./types.js";
 
 const BULK_UPSERT_CHUNK_SIZE = 500;
 
@@ -13,7 +14,7 @@ const tableCache = new WeakMap<object, Map<string, unknown>>();
 const tailorTableCache = new WeakMap<object, Map<string, unknown>>();
 
 /** 実装側で受け取るオプション（型安全性は TableEnv の公開シグネチャで担保する） */
-type AnyOptions = {
+type AnyOptions = ReadLockOptions & {
   condition?: any;
   orderBy?: readonly { column: string; direction?: "asc" | "desc" }[];
   limit?: number;
@@ -67,6 +68,14 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
   }
 
   const k = db as any;
+  function selectRows(options?: ReadLockOptions) {
+    const query = k.selectFrom(tableName);
+    if (!options?.forUpdate) return query;
+    if (!db.isTransaction) {
+      throw new KycastInputError("forUpdate requires a transaction. Use kycast(tx) inside db.transaction().execute().");
+    }
+    return query.forUpdate();
+  }
   const notFound = (id: string) => (node: QueryNode) =>
     new RecordNotFoundError(tableName, id, node);
   const withReturning = (query: any, returning?: readonly string[]) =>
@@ -81,21 +90,20 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
 
   // 実装は動的。公開型は TableEnv<DB, TTable> で付ける
   const env: Record<keyof TableEnv<DB, TTable>, (...args: any[]) => Promise<any>> = {
-    async get(id: string) {
-      const row = await k.selectFrom(tableName).selectAll().where("id", "=", id).executeTakeFirst();
+    async get(id: string, options?: ReadLockOptions) {
+      const row = await selectRows(options).selectAll().where("id", "=", id).executeTakeFirst();
       return row ?? null;
     },
 
-    async getOrThrow(id: string) {
-      return k
-        .selectFrom(tableName)
+    async getOrThrow(id: string, options?: ReadLockOptions) {
+      return selectRows(options)
         .selectAll()
         .where("id", "=", id)
         .executeTakeFirstOrThrow(notFound(id));
     },
 
     async find(options?: AnyOptions) {
-      let query = k.selectFrom(tableName);
+      let query = selectRows(options);
       query = options?.select ? query.select(options.select) : query.selectAll();
       if (options?.condition) query = query.where(options.condition);
       query = withOrderBy(query, options?.orderBy);
@@ -103,8 +111,9 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
       return query.execute();
     },
 
-    async findOne({ condition, orderBy, select }: AnyOptions) {
-      let query = k.selectFrom(tableName);
+    async findOne(options: AnyOptions) {
+      const { condition, orderBy, select } = options;
+      let query = selectRows(options);
       query = select ? query.select(select) : query.selectAll();
       query = withOrderBy(query.where(condition), orderBy).limit(1);
       return (await query.executeTakeFirst()) ?? null;
@@ -187,15 +196,24 @@ export type TableEnvs<DB, Names extends readonly unknown[]> = Names extends read
   ? OneTableEnv<DB, Head> & TableEnvs<DB, Rest>
   : unknown;
 
-export function createTable<DB>(db: KyselyDb<DB>, tailorDB = false) {
+export function createTable<DB>(db: KyselyDb<DB>, tailorDB = false, record?: KycastRecordOptions) {
   function table<T extends IdTable<DB>>(name: T): Runner<TableEnv<DB, T>>;
   function table<const Names extends readonly [IdTable<DB>, IdTable<DB>, ...IdTable<DB>[]]>(
     ...names: Names
   ): Runner<TableEnvs<DB, Names>>;
   function table(...names: IdTable<DB>[]): Runner<any> {
     if (names.length === 0) throw new KycastInputError("table() requires at least one table name.");
-    if (names.length === 1) return runner(getOrCreateTableEnv(db, names[0], tailorDB));
-    return runner(Object.fromEntries(names.map(name => [name, getOrCreateTableEnv(db, name, tailorDB)])));
+    const envs = names.map(name => getOrCreateTableEnv(db, name, tailorDB));
+    // 1テーブルなら env そのもの、複数なら { テーブル名: env }
+    const shape = (list: object[]) =>
+      names.length === 1 ? list[0] : Object.fromEntries(names.map((name, i) => [name, list[i]]));
+    if (!record) return runner(shape(envs));
+
+    return sessionRunner(() => {
+      const session = recordSession(record, { kind: "table", tables: [...names] });
+      const tracked = envs.map((env, i) => trackCalls(session.calls, env, names[i]));
+      return { env: shape(tracked), settle: session.settle };
+    });
   }
   return table;
 }

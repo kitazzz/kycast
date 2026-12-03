@@ -48,6 +48,14 @@ it("runs CRUD, multi-table reads, projected joins and transaction rollback throu
   expect(await customers(({ get }) => get("c"))).toMatchObject({ name: "after" });
 });
 
+it("sends a transactional locking read through the TailorDB driver", async () => {
+  const count = statements.length;
+  await db.transaction().execute(tx =>
+    kycast(tx, { dialect: "tailordb" }).table("Customer")(({ get }) => get("c", { forUpdate: true }))
+  );
+  expect(statements.slice(count)).toEqual(["begin", expect.stringMatching(/for update$/i), "commit"]);
+});
+
 it("executes all four projected joins through the TailorDB driver", async () => {
   const select = { Order: ["id"], Customer: ["id"] } as const;
   const count = statements.length;
