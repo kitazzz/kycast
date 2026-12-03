@@ -6,7 +6,7 @@ A thin [Kysely](https://kysely.dev/) wrapper that puts database I/O and business
 
 Suppose an AI coding agent adds a “Ship order” button and a batch job that ships eligible orders. Both work for the example order. In review, you still need to answer two questions: *Which orders should ship?* and *Can the customer go on credit hold between the check and the update?* When queries, conditions and writes are scattered across handlers, you have to trace each path to answer either question.
 
-With kycast, the server-side handler can name the tables it uses in one callback. Put the shipping policy in a plain function so a reviewer can check the rule from its inputs and expected results. The browser can share that function for a preview; the server reads the current records and checks again when it commits a shipment.
+kycast gives each answer one place in the code. The shipping policy is a plain function, so a reviewer can check the rule from its inputs and expected results. The handler names the tables it uses and does all of its reads and writes in one callback. The browser can share the policy function for a preview; the server reads the current records and checks again when it commits a shipment.
 
 ```ts
 type ShippingFacts = { orderStatus: string; creditHold: boolean }
@@ -15,6 +15,35 @@ function canShip({ orderStatus, creditHold }: ShippingFacts) {
   return orderStatus === "APPROVED" && !creditHold
 }
 ```
+
+### Confirm a shipment while the decision is still valid
+
+An order can be cancelled or a customer put on credit hold after the screen shows that shipping is allowed. At confirmation, read and lock both rows in the same transaction, check the policy, then record the shipment. This example uses PostgreSQL and assumes that the order's status column accepts `SHIPPED`.
+
+```ts
+import { kycast, type Kycast } from "kycast"
+
+const confirmShipment = (cast: Kycast<DB>, orderId: string) =>
+  cast.table("orders", "customers")(async ({ orders, customers }) => {
+    const order = await orders.getOrThrow(orderId, { forUpdate: true })
+    const customer = await customers.getOrThrow(order.customerId, { forUpdate: true })
+
+    if (!canShip({ orderStatus: order.status, creditHold: customer.creditHold })) {
+      throw new Error(`Order ${order.id} cannot ship`)
+    }
+    return orders.update(order.id, { status: "SHIPPED" })
+  })
+
+const shipped = await db.transaction().execute((tx) => confirmShipment(kycast(tx), orderId))
+```
+
+The handler receives `cast` as an argument. The screen and the batch job call the same function, each in its own transaction, and a test can [replay it without a database](#replay-production-decisions-against-a-change).
+
+Each read issues a separate `SELECT ... FOR UPDATE`. Once acquired, each lock holds until the transaction ends, so a competing change to either row waits. Two shipments for different orders of the same customer both request an exclusive lock on that customer row. The second waits there until the first transaction ends. Acquire locks in a consistent order across handlers (order first, then customer here) to reduce the risk of deadlocks.
+
+PostgreSQL also accepts a locking SELECT in autocommit mode, but its implicit transaction ends with that statement. A later update is then outside the lock's protection. The kycast table helpers catch this mistake: requesting `forUpdate` outside a transaction raises `KycastInputError` before any SQL is sent. [PostgreSQL transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html) · [Row-level locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
+
+For a screen preview, omit the locks and call the same policy with the values you read. To fetch both tables in a single SQL statement, use a [join helper](#joining-two-tables). A left join returns `null` for the customer when there is no match.
 
 ### Test the shipping rule with plain values
 
@@ -26,6 +55,60 @@ expect(canShip({ orderStatus: "PENDING", creditHold: false })).toBe(false)
 
 Ask the person who owns the shipping rule whether the expected results are right and which cases are missing. A database integration test can check that the handler reads the right customer and holds the locks through the update.
 
+### Replay production decisions against a change
+
+Value tests cover the cases someone thought of. Production has already decided many real ones, and each of them can become a jig.
+
+On a factory floor, a test jig holds a part in a fixed position, applies known inputs and checks what comes out. A kycast recording does the same for a handler. It fixes the rows the handler reads to the ones production read, and it checks every write and the final result against what production did.
+
+With recording on, kycast writes one JSON log line per callback: the rows it read, what it wrote and how it ended.
+
+```ts
+const cast = kycast(tx, { record: { name: "confirmShipment", input: { orderId } } })
+```
+
+This line is an order that production refused to ship because the customer was on credit hold:
+
+```json
+{
+  "kycast": "recording", "version": 1,
+  "name": "confirmShipment", "input": { "orderId": "o2" },
+  "scope": { "kind": "table", "tables": ["orders", "customers"] },
+  "calls": [
+    { "table": "orders", "method": "getOrThrow", "args": ["o2", { "forUpdate": true }],
+      "result": { "id": "o2", "customerId": "c9", "status": "APPROVED" } },
+    { "table": "customers", "method": "getOrThrow", "args": ["c9", { "forUpdate": true }],
+      "result": { "id": "c9", "creditHold": true } }
+  ],
+  "outcome": { "error": { "name": "Error", "message": "Order o2 cannot ship" } },
+  "durationMs": 1
+}
+```
+
+Save a sample of those lines in a file. Each line is a jig: a test puts the current code into it, without a database.
+
+```ts
+import { readFileSync } from "node:fs"
+import { parseRecordings, replay } from "kycast"
+
+const decisions = parseRecordings(readFileSync("jigs/shipments.jsonl", "utf8"))
+
+it.each(decisions)("decides like production: order $input.orderId", async (recording) => {
+  const { orderId } = recording.input as { orderId: string }
+  await replay<DB>(recording, (cast) => confirmShipment(cast, orderId))
+})
+```
+
+`replay` answers each read with the recorded rows, then compares every write and the final result with the recording. If a change drops the credit-hold check, the order above fails the test:
+
+```text
+KycastReplayError: Replay of "confirmShipment" differs from the recording:
+1. Unexpected write orders.update("o2", {"status":"SHIPPED"}): the recording has no further writes.
+   the recorded run ended with Error: Order o2 cannot ship
+```
+
+When a change is meant to alter the policy, the failing cases are the real orders it affects. Review that list with the person who owns the rule, then record new jigs. [Recording and replay](#recording-and-replay) describes what a recording contains and where replay stops.
+
 ### What to review in an AI-generated change
 
 | Where to look | What to check | Who checks it |
@@ -34,32 +117,9 @@ Ask the person who owns the shipping rule whether the expected results are right
 | `table("orders", "customers")` and its callback | Are these the right tables and rows? Are both inputs locked when confirming? | Reviewer |
 | Typed table and column references, projected fields and outer joins | Does each referenced field exist on the inferred result? Has the caller handled a missing joined row? | TypeScript with strict null checks |
 | A table read requesting `forUpdate` | Was the helper created with a transaction? | kycast raises `KycastInputError` before sending SQL if it was not. |
+| Jigs recorded from production | Does the change read, write and decide as production did? | `replay()` in CI. The reviewer reads only the differences. |
 
 The callback gives reviewers a place to look for I/O. Its table list describes the helpers it supplies. A closure can still call an outer `db` or another service, so check for those calls in review. Teams that keep database imports in a dedicated module can also enforce that import boundary with an ESLint rule.
-
-### Confirm a shipment while the decision is still valid
-
-An order can be cancelled or a customer put on credit hold after the screen shows that shipping is allowed. At confirmation, read and lock both rows in the same transaction, check the policy, then record the shipment. This example uses PostgreSQL and assumes that the order's status column accepts `SHIPPED`.
-
-```ts
-const shipped = await db.transaction().execute((tx) =>
-  kycast(tx).table("orders", "customers")(async ({ orders, customers }) => {
-    const order = await orders.getOrThrow(orderId, { forUpdate: true })
-    const customer = await customers.getOrThrow(order.customerId, { forUpdate: true })
-
-    if (!canShip({ orderStatus: order.status, creditHold: customer.creditHold })) {
-      throw new Error(`Order ${order.id} cannot ship`)
-    }
-    return orders.update(order.id, { status: "SHIPPED" })
-  }),
-)
-```
-
-Each read issues a separate `SELECT ... FOR UPDATE`. Once acquired, each lock holds until the transaction ends, so a competing change to either row waits. Two shipments for different orders of the same customer both request an exclusive lock on that customer row. The second waits there until the first transaction ends. Acquire locks in a consistent order across handlers (order first, then customer here) to reduce the risk of deadlocks.
-
-PostgreSQL also accepts a locking SELECT in autocommit mode, but its implicit transaction ends with that statement. A later update is then outside the lock's protection. The kycast table helpers catch this mistake: requesting `forUpdate` outside a transaction raises `KycastInputError` before any SQL is sent. [PostgreSQL transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html) · [Row-level locks](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS)
-
-For a screen preview, omit the locks and call the same policy with the values you read. To fetch both tables in a single SQL statement, use a [join helper](#joining-two-tables). A left join returns `null` for the customer when there is no match.
 
 ### Keep billing changes at the boundary
 
@@ -76,7 +136,8 @@ For table-oriented CRUD, repositories that mostly forward reads and copy fields 
 - **Testable business rules** — Fetch the inputs in a database callback and pass them to ordinary functions. Test those functions with plain values.
 - **Explicit transactions and locks** — The caller starts the transaction and controls retries. Pass the transaction to kycast and request row locks on individual table reads with `forUpdate`. A locking read outside a transaction raises `KycastInputError`.
 - **Two levels of access** — `cast.table()` for everyday CRUD; `cast.query()` as an escape hatch with the full Kysely query builder.
-- **Observable** — `kycastLogger()` records every query and every failed query in a structured format.
+- **Observable** — `kycastLogger()` records every query and every failed query in a structured format, without values by default.
+- **Jigs from production** — `record` logs what each callback read, wrote and returned. `replay()` uses each log line as a test jig: it holds your code to the same inputs and checks that it decides the same way.
 
 ## Requirements
 
@@ -183,7 +244,7 @@ In the preview, the final step's return value becomes `estimate`. For confirmati
 
 ### Concurrent requests
 
-Another request can change the row between `read` and `write`: two reservations can both read `PENDING`, or someone can change `amount` that `reserve` used to compute the new total. Make the write conditional on **every column the decision used**, and treat "0 rows updated" as a conflict. `cast.query()` provides the query builder for conditional updates:
+Another request can change the row between the read and the write: two reservations can both read `PENDING`, or someone can change the `amount` that `reserve` used to compute the new total. On PostgreSQL and TailorDB you can [lock the rows you read](#lock-rows-before-updating-them). On SQLite, or when you prefer not to hold locks, make the write conditional on **every column the decision used**, and treat "0 rows updated" as a conflict. `cast.query()` provides the query builder for conditional updates:
 
 ```ts
 const reserved = await cast.query(async ({ selectFrom, updateTable }) => {
@@ -293,7 +354,7 @@ await orders(({ delete: del }) => del(id))         // idempotent
 
 ### Query API (escape hatch)
 
-Use `cast.query()` for JOINs, aggregations and anything else the Table API does not cover.
+Use `cast.query()` for aggregations, conditional updates, joins beyond the four equality helpers and anything else the Table API does not cover.
 
 ```ts
 const rows = await cast.query(({ selectFrom }) =>
@@ -368,13 +429,91 @@ log: kycastLogger((event) => myLogger.info(event))
 
 A logger that throws or rejects never changes the outcome of the query: successful queries still succeed and failed queries still reject with the original database error. Logger failures go to `console.error`, or to `onLoggerError` if you pass one.
 
-The log does not contain result rows, because Kysely's `log` hook does not receive them. Recording results for regression testing (jig) is planned separately.
+The log does not contain result rows, because Kysely's `log` hook does not receive them. To capture the rows each callback read and wrote, and replay them in tests, use [recording](#recording-and-replay).
+
+## Recording and replay
+
+`kycastLogger()` tells you which SQL ran. A recording tells you what a callback decided: the rows it read, the writes it made and the value or error it ended with. `replay()` uses a recording as a jig for your code: it holds the reads to the recorded rows and checks that a change still writes and decides the same way.
+
+### Record
+
+```ts
+const cast = kycast(tx, {
+  record: {
+    name: "confirmShipment",                       // label for finding the handler to replay
+    input: { orderId },                            // the handler's own arguments
+    write: (recording) => logger.info(recording),  // default: one JSON line on stdout
+  },
+})
+```
+
+Every call of a `cast.table(...)`, join or `cast.query()` callback produces one recording when it settles. All three options are optional: `record: {}` writes unnamed recordings to stdout. Create the `kycast` instance per request, as you already do for a transaction, so that `input` describes that request. To sample, pass `record` for only some requests.
+
+| Field | Content |
+| --- | --- |
+| `name`, `input` | The values you passed to `record` |
+| `scope` | The tables or the join the callback was created for |
+| `calls` | Each helper call in order: table, method, arguments, and the returned rows or the error |
+| `outcome` | The callback's return value after `steps`, or the `name` and `message` of its error |
+| `durationMs` | Time from the start of the callback until it settled |
+
+Values that JSON cannot represent are written as tagged objects and restored on replay: `Date` as `{ "$date": "..." }`, `bigint` as `{ "$bigint": "..." }`, byte arrays as `{ "$hex": "..." }`. A `condition` callback is recorded as the SQL fragment it builds, such as `{ "$sql": "\"status\" = $1", "parameters": ["PENDING"] }`.
+
+**Recordings contain row data.** `kycastLogger()` leaves values out by default; a recording cannot, because replay needs them. Enable `record` only where your data policy allows those rows in logs. If you strip columns in `write`, strip only columns that no decision reads, or the replay will decide differently.
+
+A recorder that throws or rejects never changes the outcome of the callback. The failure goes to `console.error`.
+
+### Replay
+
+```ts
+await replay<DB>(recording, (cast) => confirmShipment(cast, orderId))
+```
+
+`replay(recording, run)` calls `run` with a `cast` that never touches a database. It resolves when the code behaves as recorded and rejects with `KycastReplayError` when it does not.
+
+| What the code does | How replay treats it |
+| --- | --- |
+| Reads: `get`, `getOrThrow`, `find`, `findOne`, a join's `find`, a `SELECT` in `cast.query()` | Returns the recorded result for the same table, method and arguments. The order of reads does not matter, and a read the code no longer makes is ignored. A read that was never recorded is a mismatch. |
+| Writes: `create`, `update`, `upsert`, `bulkUpsert`, `delete`, other statements in `cast.query()` | Must match the recorded writes in order and in content. Each returns its recorded result. A missing, extra or different write is a mismatch. |
+| Return value or error | Must equal the recorded outcome. A recording that ended in an error replays successfully when the callback fails with the same error name and message. |
+
+`KycastReplayError.mismatches` lists each difference, with the recorded and the replayed call side by side:
+
+```text
+Write differs from the recording.
+   recorded: orders.update("o1", {"status":"SHIPPED"})
+   replayed: orders.update("o1", {"status":"DISPATCHED"})
+```
+
+Errors in a recording are thrown again during replay. `RecordNotFoundError` and `KycastInputError` keep their class. Other errors become an `Error` with the recorded `name`, `message` and `code`.
+
+A handler that runs several callbacks produces several recordings. Pass them as an array in the order they were written. Put a request ID in `input` to group them.
+
+```ts
+await replay<DB>([orderRecording, paymentRecording], (cast) => checkout(cast, input))
+```
+
+### Where replay stops
+
+A jig is cut for one part and checks only what is clamped into it. Replay has the same limits.
+
+- **Only database access through `cast` is replayed.** A handler that closes over another `db`, calls another service or reads the clock still does that for real.
+- **Values generated inside the handler differ on every run.** A write that contains a new UUID or the current time never matches its recording. Generate such values in the caller, pass them to the handler and include them in `input`.
+- **A read that production never made has no recorded rows.** If a change needs a new table or a different condition, replay reports the missing read. Record a new jig after the change ships.
+- **`cast.query()` is recorded per SQL statement.** The SQL is written in a dialect-neutral spelling used only for matching, with its parameters. Rewriting a query makes its recording unusable even when the rows would be the same. `stream()` cannot be replayed. A query error that the callback catches and recovers from is recorded without its name, message or code.
+
+Table API and join recordings name helper calls, not SQL. They keep working when kycast changes the SQL it generates, and a recording made on PostgreSQL or TailorDB replays in a test with no database at all.
 
 ## API reference
 
-### `kycast(db)`
+### `kycast(db, options?)`
 
-`db` is a `Kysely<DB>` or a `Transaction<DB>`. Provides `table`, `query`, and the four [join helpers](#joining-two-tables).
+`db` is a `Kysely<DB>` or a `Transaction<DB>`. Provides `table`, `query`, and the four [join helpers](#joining-two-tables). `Kycast<DB>` is the type of the returned object; use it for handlers that take `cast` as an argument.
+
+| Option | |
+|--------|---|
+| `dialect: "tailordb"` | Apply the [TailorDB](#tailordb) rules for joins and upserts |
+| `record: { name?, input?, write? }` | Write a [recording](#recording-and-replay) for every callback |
 
 ### `cast.table(name)`
 
@@ -402,6 +541,22 @@ Returns a function that accepts a query callback and optional steps.
 
 Same callback and optional steps as `cast.table(name)`, with `QueryEnv` (`selectFrom`, `insertInto`, `updateTable`, `deleteFrom`) as the environment.
 
+### `cast.innerJoin(left, right)`, `leftJoin`, `rightJoin`, `fullJoin`
+
+`left` and `right` are `"table.column"` references to compare for equality. Returns a function with the same callback and optional steps as `cast.table(name)`. The environment has one method:
+
+| Method | Signature |
+|--------|-----------|
+| `find` | `({ select: { [table]: columns } }?) => Promise<{ [table]: Row \| null }[]>` |
+
+### `replay(recordings, run)`
+
+`recordings` is one `KycastRecording` or an array of them. `run` receives a `Kycast<DB>` backed by the recordings. Returns `Promise<void>`; rejects with `KycastReplayError` on a mismatch.
+
+### `parseRecordings(text)`
+
+Returns the recordings found in log text with one JSON object per line. Lines that are not kycast recordings are skipped.
+
 ### `kycastLogger(fn?, options?)`
 
 | Option | Default | |
@@ -415,7 +570,8 @@ Same callback and optional steps as `cast.table(name)`, with `QueryEnv` (`select
 | Class | When |
 |-------|------|
 | `RecordNotFoundError` | `getOrThrow` / `update` with an unknown id. Extends Kysely's `NoResultError`; has `table` and `id`. |
-| `KycastInputError` | Invalid `upsert` / `bulkUpsert` input, detected before SQL is sent. |
+| `KycastInputError` | Input that kycast rejects before any SQL is sent: invalid `upsert` / `bulkUpsert` rows, `forUpdate` outside a transaction, an unknown table in a join `select`. |
+| `KycastReplayError` | `replay()` found a difference between the code and the recording; has `mismatches`. |
 
 ## Development
 
