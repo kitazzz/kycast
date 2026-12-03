@@ -1,10 +1,7 @@
-import type {
-  KyselyDb,
-  Step,
-  TableEnv,
-  TableWithId,
-  UpsertOptions,
-} from "./types.js";
+import type { QueryNode } from "kysely";
+import { KycastInputError, RecordNotFoundError } from "./errors.js";
+import { runFlow } from "./flow.js";
+import type { Flow, IdTable, KyselyDb, Step, TableEnv } from "./types.js";
 
 const BULK_UPSERT_CHUNK_SIZE = 500;
 
@@ -12,179 +9,173 @@ const BULK_UPSERT_CHUNK_SIZE = 500;
  * WeakMap によるキャッシュ
  * 同じ db インスタンス + テーブル名なら同じ TableEnv インスタンスを返す
  */
-const tableCache = new WeakMap<object, Map<string, TableEnv<any, any>>>();
+const tableCache = new WeakMap<object, Map<string, unknown>>();
 
-function getOrCreateTableEnv<
-  DB,
-  TTable extends TableWithId<DB> & keyof DB & string,
->(db: KyselyDb<DB>, tableName: TTable): TableEnv<DB, TTable> {
+/** 実装側で受け取るオプション（型安全性は TableEnv の公開シグネチャで担保する） */
+type AnyOptions = {
+  condition?: any;
+  orderBy?: readonly { column: string; direction?: "asc" | "desc" }[];
+  limit?: number;
+  select?: readonly string[];
+  returning?: readonly string[];
+  conflictColumns?: readonly string[];
+};
+
+/** 値が undefined の列を取り除く（Kysely も undefined の値は無視する） */
+function definedColumns(input: object): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined));
+}
+
+function updateColumns(
+  method: string,
+  tableName: string,
+  columns: string[],
+  conflictColumns: readonly string[]
+): string[] {
+  const updatable = columns.filter((c) => !conflictColumns.includes(c));
+  if (updatable.length === 0) {
+    throw new KycastInputError(
+      `${method}() on table "${tableName}": no columns to update besides the conflict columns ` +
+        `[${conflictColumns.join(", ")}]. Pass at least one other column, or use create()/get() instead.`
+    );
+  }
+  return updatable;
+}
+
+export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
+  db: KyselyDb<DB>,
+  tableName: TTable
+): TableEnv<DB, TTable> {
   let dbCache = tableCache.get(db as object);
   if (!dbCache) {
     dbCache = new Map();
     tableCache.set(db as object, dbCache);
   }
 
-  if (dbCache.has(tableName)) {
-    return dbCache.get(tableName) as TableEnv<DB, TTable>;
-  }
+  const cached = dbCache.get(tableName);
+  if (cached) return cached as TableEnv<DB, TTable>;
 
-  const env: TableEnv<DB, TTable> = {
-    async get(id) {
-      const row = await (db as any)
-        .selectFrom(tableName)
-        .selectAll()
-        .where("id", "=", id)
-        .executeTakeFirst();
+  const k = db as any;
+  const notFound = (id: string) => (node: QueryNode) =>
+    new RecordNotFoundError(tableName, id, node);
+  const withReturning = (query: any, returning?: readonly string[]) =>
+    returning ? query.returning(returning) : query.returningAll();
+  const withOrderBy = (
+    query: any,
+    orderBy?: readonly { column: string; direction?: "asc" | "desc" }[]
+  ) => {
+    for (const o of orderBy ?? []) query = query.orderBy(o.column, o.direction ?? "asc");
+    return query;
+  };
+
+  // 実装は動的。公開型は TableEnv<DB, TTable> で付ける
+  const env: Record<keyof TableEnv<DB, TTable>, (...args: any[]) => Promise<any>> = {
+    async get(id: string) {
+      const row = await k.selectFrom(tableName).selectAll().where("id", "=", id).executeTakeFirst();
       return row ?? null;
     },
 
-    async getOrThrow(id) {
-      const row = await (db as any)
+    async getOrThrow(id: string) {
+      return k
         .selectFrom(tableName)
         .selectAll()
         .where("id", "=", id)
-        .executeTakeFirst();
-      if (!row) {
-        throw new Error(
-          `Record not found in table "${tableName}" with id: ${id}`
-        );
-      }
-      return row;
+        .executeTakeFirstOrThrow(notFound(id));
     },
 
-    async find(options) {
-      let query: any = db;
-      query = (db as any).selectFrom(tableName);
-      query = options?.select
-        ? query.select(options.select)
-        : query.selectAll();
-      if (options?.condition) {
-        query = query.where(options.condition);
-      }
-      if (options?.orderBy) {
-        for (const o of options.orderBy) {
-          query = query.orderBy(o.column, o.direction ?? "asc");
-        }
-      }
-      if (options?.limit !== undefined) {
-        query = query.limit(options.limit);
-      }
+    async find(options?: AnyOptions) {
+      let query = k.selectFrom(tableName);
+      query = options?.select ? query.select(options.select) : query.selectAll();
+      if (options?.condition) query = query.where(options.condition);
+      query = withOrderBy(query, options?.orderBy);
+      if (options?.limit !== undefined) query = query.limit(options.limit);
       return query.execute();
     },
 
-    async findOne({ condition, orderBy, select }) {
-      let query: any = (db as any).selectFrom(tableName);
+    async findOne({ condition, orderBy, select }: AnyOptions) {
+      let query = k.selectFrom(tableName);
       query = select ? query.select(select) : query.selectAll();
-      query = query.where(condition);
-      if (orderBy) {
-        for (const o of orderBy) {
-          query = query.orderBy(o.column, o.direction ?? "asc");
-        }
-      } else {
-        query = query.orderBy("createdAt", "desc");
-      }
-      const row = await query.executeTakeFirst();
-      return row ?? null;
+      query = withOrderBy(query.where(condition), orderBy).limit(1);
+      return (await query.executeTakeFirst()) ?? null;
     },
 
-    async create(input, options) {
-      let query: any = (db as any).insertInto(tableName).values(input);
-      query = options?.returning
-        ? query.returning(options.returning)
-        : query.returningAll();
-      return query.executeTakeFirstOrThrow();
+    async create(input: object, options?: AnyOptions) {
+      const query = k.insertInto(tableName).values(input);
+      return withReturning(query, options?.returning).executeTakeFirstOrThrow();
     },
 
-    async update(id, data, options) {
-      let query: any = (db as any)
-        .updateTable(tableName)
-        .set(data)
-        .where("id", "=", id);
-      query = options?.returning
-        ? query.returning(options.returning)
-        : query.returningAll();
-      return query.executeTakeFirstOrThrow();
+    async update(id: string, data: object, options?: AnyOptions) {
+      const query = k.updateTable(tableName).set(data).where("id", "=", id);
+      return withReturning(query, options?.returning).executeTakeFirstOrThrow(notFound(id));
     },
 
-    async upsert(input, options) {
-      const conflictColumns = (options as UpsertOptions<DB, TTable>)
-        ?.conflictColumns ?? ["id"];
-      const updateData = Object.fromEntries(
-        Object.entries(input as Record<string, unknown>).filter(
-          ([key]) => !conflictColumns.includes(key as any)
-        )
-      );
-      let query: any = (db as any)
+    async upsert(input: object, options?: AnyOptions) {
+      const conflictColumns = options?.conflictColumns ?? ["id"];
+      const values = definedColumns(input);
+      const columns = updateColumns("upsert", tableName, Object.keys(values), conflictColumns);
+      const updateSet = Object.fromEntries(columns.map((c) => [c, values[c]]));
+      const query = k
         .insertInto(tableName)
-        .values(input)
-        .onConflict((oc: any) =>
-          oc.columns(conflictColumns).doUpdateSet(updateData)
-        );
-      query = options?.returning
-        ? query.returning(options.returning)
-        : query.returningAll();
-      return query.executeTakeFirstOrThrow();
+        .values(values)
+        .onConflict((oc: any) => oc.columns(conflictColumns).doUpdateSet(updateSet));
+      return withReturning(query, options?.returning).executeTakeFirstOrThrow();
     },
 
-    async bulkUpsert(inputs, options) {
+    async bulkUpsert(inputs: readonly object[], options?: AnyOptions) {
       if (inputs.length === 0) return [];
 
-      const conflictColumns = (options as UpsertOptions<DB, TTable>)
-        ?.conflictColumns ?? ["id"];
-      const firstInput = inputs[0] as Record<string, unknown>;
+      const conflictColumns = options?.conflictColumns ?? ["id"];
+      const rows = inputs.map(definedColumns);
+
+      // 行ごとに列が違うと、列のない行は既定値・NULL で既存行を上書きしてしまう
+      // 列名にカンマ等が含まれても区別できるよう、ソートした配列を JSON で比較する
+      const signature = (r: Record<string, unknown>) => JSON.stringify(Object.keys(r).sort());
+      const signatures = [...new Set(rows.map(signature))].sort();
+      if (signatures.length > 1) {
+        throw new KycastInputError(
+          `bulkUpsert() on table "${tableName}": every row must specify the same columns ` +
+            `(columns with undefined values count as unspecified). Found: ` +
+            signatures.join(" / ")
+        );
+      }
+
+      const columns = updateColumns("bulkUpsert", tableName, Object.keys(rows[0]), conflictColumns);
       const updateSet = Object.fromEntries(
-        Object.keys(firstInput)
-          .filter((key) => !conflictColumns.includes(key as any))
-          .map((key) => [key, (eb: any) => eb.ref(`excluded.${key}`)])
+        columns.map((c) => [c, (eb: any) => eb.ref(`excluded.${c}`)])
       );
 
-      const results: any[] = [];
-      for (let i = 0; i < inputs.length; i += BULK_UPSERT_CHUNK_SIZE) {
-        const chunk = inputs.slice(i, i + BULK_UPSERT_CHUNK_SIZE);
-        let query: any = (db as any)
+      const results: unknown[] = [];
+      for (let i = 0; i < rows.length; i += BULK_UPSERT_CHUNK_SIZE) {
+        const query = k
           .insertInto(tableName)
-          .values(chunk)
-          .onConflict((oc: any) =>
-            oc.columns(conflictColumns).doUpdateSet(updateSet)
-          );
-        query = options?.returning
-          ? query.returning(options.returning)
-          : query.returningAll();
-        results.push(...(await query.execute()));
+          .values(rows.slice(i, i + BULK_UPSERT_CHUNK_SIZE))
+          .onConflict((oc: any) => oc.columns(conflictColumns).doUpdateSet(updateSet));
+        results.push(...(await withReturning(query, options?.returning).execute()));
       }
       return results;
     },
 
-    async delete(id) {
-      await (db as any)
-        .deleteFrom(tableName)
-        .where("id", "=", id)
-        .executeTakeFirstOrThrow();
+    async delete(id: string) {
+      await k.deleteFrom(tableName).where("id", "=", id).execute();
     },
   };
 
   dbCache.set(tableName, env);
-  return env;
+  return env as unknown as TableEnv<DB, TTable>;
 }
 
 export function createTable<DB>(db: KyselyDb<DB>) {
-  return function table<TTable extends TableWithId<DB> & keyof DB & string>(
-    tableName: TTable
-  ) {
-    return async function run<T>(
+  return function table<TTable extends IdTable<DB>>(tableName: TTable) {
+    /** 取得 → 変換。steps はクエリ実行後の結果変換として順に適用される */
+    function run<T>(
       queryFn: (env: TableEnv<DB, TTable>) => Promise<T>,
-      steps: Step<T>[] = []
-    ): Promise<T> {
-      const env = getOrCreateTableEnv(db, tableName);
-
-      // [拡張ポイント] jig: queryFn 実行前後にフック可能
-      let value = await queryFn(env);
-
-      for (const step of steps) {
-        value = await step(value);
-      }
-
-      return value;
-    };
+      steps?: Step<T>[]
+    ): Promise<T>;
+    /** 読み込み → 判定 → 保存。decide が例外を投げれば write は実行されない */
+    function run<R, P, W>(flow: Flow<TableEnv<DB, TTable>, R, P, W>): Promise<W>;
+    function run(def: any, steps?: Step<any>[]): Promise<unknown> {
+      return runFlow(getOrCreateTableEnv(db, tableName), def, steps);
+    }
+    return run;
   };
 }
