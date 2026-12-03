@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Lowest supported and latest Kysely within the peer range.
+        kysely: ["0.28.0", "0.29"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Use kysely ${{ matrix.kysely }}
+        run: pnpm add -D kysely@${{ matrix.kysely }}
+      - run: pnpm typecheck
+      - run: pnpm test:run
+      - run: pnpm build
+      - name: Check packed tarball from clean ESM/CJS consumers
+        run: pnpm check:package
+        env:
+          KYSELY_VERSION: ${{ matrix.kysely }}
+
+  # README tells users to `pnpm add github:...`. That path clones the commit from GitHub
+  # and builds it with `prepare` on the user's machine, which the tarball check never runs.
+  git-install:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The repo's own pnpm runs a Git dependency's `prepare` without asking.
+          - consumer-pnpm: "10.5.2"
+            expect-allowlist: "false"
+          # Current pnpm refuses until the entry it prints is added to allowBuilds.
+          - consumer-pnpm: "12.21.0"
+            expect-allowlist: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install this commit from GitHub into clean ESM/CJS consumers
+        run: node scripts/check-package.mjs --from-git
+        env:
+          # For a PR, the head repository and SHA (works for forks too); otherwise this commit.
+          GIT_SPEC: github:${{ github.event.pull_request.head.repo.full_name || github.repository }}#${{ github.event.pull_request.head.sha || github.sha }}
+          CONSUMER_PNPM: ${{ matrix.consumer-pnpm }}
+          EXPECT_ALLOWLIST: ${{ matrix.expect-allowlist }}
