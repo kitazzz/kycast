@@ -25,3 +25,17 @@ export class KycastInputError extends Error {
     this.name = "KycastInputError";
   }
 }
+
+/**
+ * replay() で、再生したコードの振る舞いが記録と一致しなかった。
+ * `mismatches` に、食い違った点が見つかった順に入る。
+ */
+export class KycastReplayError extends Error {
+  readonly mismatches: readonly string[];
+
+  constructor(mismatches: readonly string[], title = "Replay differs from the recording") {
+    super(`${title}:\n${mismatches.map((m, i) => `${i + 1}. ${m}`).join("\n")}`);
+    this.name = "KycastReplayError";
+    this.mismatches = mismatches;
+  }
+}

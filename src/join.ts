@@ -1,6 +1,7 @@
 import { sql, type TableMetadata } from "kysely";
 import { KycastInputError } from "./errors.js";
-import { runner, type Runner } from "./runner.js";
+import { recordSession, trackCalls, type KycastRecordOptions } from "./record.js";
+import { runner, sessionRunner, type Runner } from "./runner.js";
 import type { ColumnOf, IdTable, KyselyDb, PickedRow, Row } from "./types.js";
 
 type Kind = "innerJoin" | "leftJoin" | "rightJoin" | "fullJoin";
@@ -44,7 +45,9 @@ export interface JoinEnv<DB, L extends keyof DB, R extends keyof DB, J extends K
   ): Promise<Joined<DB, Pair<L, R>, J, S>>;
 }
 
-export function createJoin<DB, J extends Kind>(db: KyselyDb<DB>, kind: J, tailorDB = false) {
+export function createJoin<DB, J extends Kind>(
+  db: KyselyDb<DB>, kind: J, tailorDB = false, record?: KycastRecordOptions
+) {
   return function join<A extends Ref<DB>, B extends Exclude<Ref<DB>, `${Owner<DB, A>}.${string}`>>(
     leftRef: A, rightRef: B
   ): Runner<JoinEnv<DB, Owner<DB, A>, Owner<DB, B>, J>> {
@@ -78,7 +81,13 @@ export function createJoin<DB, J extends Kind>(db: KyselyDb<DB>, kind: J, tailor
         ),
       ])));
     }
-    return runner({ find } as JoinEnv<DB, Owner<DB, A>, Owner<DB, B>, J>);
+    type Env = JoinEnv<DB, Owner<DB, A>, Owner<DB, B>, J>;
+    if (!record) return runner({ find } as Env);
+
+    return sessionRunner(() => {
+      const session = recordSession(record, { kind, on: [leftRef, rightRef] });
+      return { env: trackCalls(session.calls, { find }) as Env, settle: session.settle };
+    });
   };
 }
 

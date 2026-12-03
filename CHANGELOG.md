@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added recording and replay. `kycast(db, { record })` writes one JSON log line per callback with the rows it read, the writes it made and its outcome. `replay(recording, run)` runs your code against those lines without a database and rejects with `KycastReplayError` when a read, a write or the outcome differs. `parseRecordings(text)` extracts recordings from log text. See "Recording and replay" in the README for the limits, including that recordings contain row data.
+- Exported the `Kycast<DB>` type for handlers that take `cast` as an argument, and `KycastOptions`.
+
 - Added transactional row locking via `forUpdate: true` on Table API reads.
 
 - Added TailorDB support with an SDK-generated Kysely connection and explicit join projections.

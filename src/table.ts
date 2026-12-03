@@ -1,6 +1,7 @@
 import type { QueryNode } from "kysely";
 import { KycastInputError, RecordNotFoundError } from "./errors.js";
-import { runner, type Runner } from "./runner.js";
+import { recordSession, trackCalls, type KycastRecordOptions } from "./record.js";
+import { runner, sessionRunner, type Runner } from "./runner.js";
 import type { IdTable, KyselyDb, ReadLockOptions, TableEnv } from "./types.js";
 
 const BULK_UPSERT_CHUNK_SIZE = 500;
@@ -195,15 +196,24 @@ export type TableEnvs<DB, Names extends readonly unknown[]> = Names extends read
   ? OneTableEnv<DB, Head> & TableEnvs<DB, Rest>
   : unknown;
 
-export function createTable<DB>(db: KyselyDb<DB>, tailorDB = false) {
+export function createTable<DB>(db: KyselyDb<DB>, tailorDB = false, record?: KycastRecordOptions) {
   function table<T extends IdTable<DB>>(name: T): Runner<TableEnv<DB, T>>;
   function table<const Names extends readonly [IdTable<DB>, IdTable<DB>, ...IdTable<DB>[]]>(
     ...names: Names
   ): Runner<TableEnvs<DB, Names>>;
   function table(...names: IdTable<DB>[]): Runner<any> {
     if (names.length === 0) throw new KycastInputError("table() requires at least one table name.");
-    if (names.length === 1) return runner(getOrCreateTableEnv(db, names[0], tailorDB));
-    return runner(Object.fromEntries(names.map(name => [name, getOrCreateTableEnv(db, name, tailorDB)])));
+    const envs = names.map(name => getOrCreateTableEnv(db, name, tailorDB));
+    // 1テーブルなら env そのもの、複数なら { テーブル名: env }
+    const shape = (list: object[]) =>
+      names.length === 1 ? list[0] : Object.fromEntries(names.map((name, i) => [name, list[i]]));
+    if (!record) return runner(shape(envs));
+
+    return sessionRunner(() => {
+      const session = recordSession(record, { kind: "table", tables: [...names] });
+      const tracked = envs.map((env, i) => trackCalls(session.calls, env, names[i]));
+      return { env: shape(tracked), settle: session.settle };
+    });
   }
   return table;
 }
