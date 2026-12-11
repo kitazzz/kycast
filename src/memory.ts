@@ -61,6 +61,16 @@ interface Context {
   record?: KycastRecordOptions;
 }
 
+/** 行が列を独自のプロパティとして持つか（"__proto__" のような名前でも継承したものを拾わない） */
+function hasColumn(row: Values, column: string): boolean {
+  return Object.prototype.hasOwnProperty.call(row, column);
+}
+
+/** 列の値。行が持たない列は undefined */
+function field(row: Values, column: string): unknown {
+  return hasColumn(row, column) ? row[column] : undefined;
+}
+
 /**
  * 行の値を複製する。Date と、Buffer を含むバイト列は同じクラスのまま複製する
  * （structuredClone は Buffer を Uint8Array に変えてしまう）。
@@ -222,11 +232,11 @@ class MemoryTable {
 
   /** 新しい行を作る（id の生成と既定値の適用を含む） */
   newRow(method: string, input: Values): Values {
-    const row: Values = {};
-    for (const [column, value] of Object.entries(this.ctx.defaults[this.name] ?? {})) {
-      if (input[column] === undefined) row[column] = clone(typeof value === "function" ? value() : value);
-    }
-    Object.assign(row, clone(input));
+    // 代入や Object.assign は "__proto__" という列を落とすので、エントリーから組み立てる
+    const defaults = Object.entries(this.ctx.defaults[this.name] ?? {})
+      .filter(([column]) => field(input, column) === undefined)
+      .map(([column, value]) => [column, clone(typeof value === "function" ? value() : value)]);
+    const row: Values = Object.fromEntries([...defaults, ...Object.entries(clone(input))]);
     if (row.id === undefined) {
       if (!this.ctx.generateId) {
         throw new KycastInputError(
@@ -244,7 +254,7 @@ class MemoryTable {
       throw new KycastInputError(`Table "${this.name}": id must be a string in memory mode, but got ${typeof row.id}.`);
     }
     for (const column of this.ctx.constraints[this.name]?.required ?? []) {
-      if (row[column] === null || row[column] === undefined) {
+      if (field(row, column) == null) {
         throw new KycastConstraintError(
           this.name, [column], "required",
           `Column "${column}" of table "${this.name}" is required, but the row has no value for it.`
@@ -260,16 +270,16 @@ class MemoryTable {
     if (row.id !== replacing && draft.has(row.id as string)) this.duplicate(["id"], row);
     for (const entry of unique) {
       const columns = typeof entry === "string" ? [entry] : [...entry];
-      if (columns.some((c) => row[c] === null || row[c] === undefined)) continue;
+      if (columns.some((c) => field(row, c) == null)) continue;
       for (const other of draft.values()) {
         if (other.id === replacing || other.id === row.id) continue;
-        if (columns.every((c) => sameValue(row[c], other[c]))) this.duplicate(columns, row);
+        if (columns.every((c) => sameValue(field(row, c), field(other, c)))) this.duplicate(columns, row);
       }
     }
   }
 
   duplicate(columns: string[], row: Values): never {
-    const key = columns.map((c) => `${c}=${display(row[c])}`).join(", ");
+    const key = columns.map((c) => `${c}=${display(field(row, c))}`).join(", ");
     throw new KycastConstraintError(
       this.name, columns, "unique",
       `Duplicate key in table "${this.name}": a row with ${key} already exists.`
@@ -331,9 +341,9 @@ class MemoryTable {
   ): Values {
     const candidate = this.newRow(method, values);
     this.checkRequired(candidate);
-    const complete = conflictColumns.every((c) => candidate[c] !== null && candidate[c] !== undefined);
+    const complete = conflictColumns.every((c) => field(candidate, c) != null);
     const existing = complete
-      ? [...draft.values()].find((row) => conflictColumns.every((c) => sameValue(row[c], candidate[c])))
+      ? [...draft.values()].find((row) => conflictColumns.every((c) => sameValue(field(row, c), field(candidate, c))))
       : undefined;
     if (existing && affected?.has(existing.id as string)) {
       throw new KycastInputError(
@@ -342,7 +352,7 @@ class MemoryTable {
       );
     }
     const row = existing
-      ? this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, values[c]])))
+      ? this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, field(values, c)])))
       : this.add(draft, touch, candidate);
     affected?.add(row.id as string);
     return row;
@@ -351,14 +361,14 @@ class MemoryTable {
 
 function project(row: Values, columns?: readonly string[]): Values {
   if (!columns) return clone(row);
-  return Object.fromEntries(columns.map((c) => [c, c in row ? clone(row[c]) : null]));
+  return Object.fromEntries(columns.map((c) => [c, hasColumn(row, c) ? clone(row[c]) : null]));
 }
 
 function sortRows(rows: Values[], orderBy?: readonly { column: string; direction?: "asc" | "desc" }[]): Values[] {
   if (!orderBy?.length) return rows;
   return [...rows].sort((a, b) => {
     for (const { column, direction } of orderBy) {
-      const order = compareForOrder(a[column], b[column]);
+      const order = compareForOrder(field(a, column), field(b, column));
       if (order !== 0) return direction === "desc" ? -order : order;
     }
     return 0;
@@ -384,7 +394,7 @@ function tableEnv(table: MemoryTable, name: string, ctx: Context) {
           throw new KycastInputError(`The condition refers to "${owner}.${column}", but this reads table "${name}".`);
         }
       });
-      rows = rows.filter((row) => test((_owner, column) => row[column] ?? null) === true);
+      rows = rows.filter((row) => test((_owner, column) => field(row, column) ?? null) === true);
     }
     return sortRows(rows, options?.orderBy);
   };
@@ -487,7 +497,7 @@ function joinFind(kind: Kind, view: View, ctx: Context, tables: [string, string]
     const pairs: [Values | null, Values | null][] = [];
     const matchedRight = new Set<Values>();
     for (const l of leftRows) {
-      const matches = rightRows.filter((r) => sameValue(l[leftColumn], r[rightColumn]));
+      const matches = rightRows.filter((r) => sameValue(field(l, leftColumn), field(r, rightColumn)));
       for (const r of matches) {
         pairs.push([l, r]);
         matchedRight.add(r);

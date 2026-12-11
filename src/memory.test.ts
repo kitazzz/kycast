@@ -207,6 +207,41 @@ describe("kycastMemory()", () => {
     expect(memory.rows("docs")[0].meta).toEqual({ tags: ["a"] });
   });
 
+  it('keeps a column named "__proto__" like any other column', async () => {
+    type ProtoDB = { things: { id: string; __proto__: string | null; name: string | null } };
+    const input = JSON.parse('{"id":"t1","__proto__":"a"}');
+    const memory = kycastMemory<ProtoDB>(
+      {},
+      { defaults: { things: { name: "n" } }, constraints: { things: { unique: ["__proto__"], required: ["__proto__"] } } }
+    );
+    const things = memory.cast.table("things");
+
+    const created = await things(({ create }) => create(input));
+    expect(Object.keys(created).sort()).toEqual(["__proto__", "id", "name"]);
+    expect(Object.getOwnPropertyDescriptor(created, "__proto__")?.value).toBe("a");
+
+    await expect(things(({ create }) => create(JSON.parse('{"id":"t2","__proto__":"a"}')))).rejects.toThrow(
+      KycastConstraintError
+    );
+    await expect(things(({ create }) => create({ id: "t3" } as any))).rejects.toThrow(/"__proto__".*required/);
+
+    await things(({ update }) => update("t1", JSON.parse('{"__proto__":"b"}')));
+    const found = await things(({ find }) =>
+      find({ condition: (eb: any) => eb("__proto__", "=", "b"), orderBy: [{ column: "__proto__" }], select: ["__proto__"] })
+    );
+    expect(found.map((row) => Object.getOwnPropertyDescriptor(row, "__proto__")?.value)).toEqual(["b"]);
+  });
+
+  it('reads a missing "__proto__" column as null, not as the object prototype', async () => {
+    type ProtoDB = { things: { id: string; __proto__: string | null } };
+    const things = kycastMemory<ProtoDB>({ things: [{ id: "t1" } as any] }).cast.table("things");
+    const found = await things(({ find }) =>
+      find({ condition: (eb: any) => eb("__proto__", "is", null), select: ["__proto__"] })
+    );
+    expect(found).toHaveLength(1);
+    expect(Object.getOwnPropertyDescriptor(found[0], "__proto__")?.value).toBeNull();
+  });
+
   describe("conditions", () => {
     const find = (condition: (eb: any) => any) =>
       seed().cast.table("orders")(({ find }) => find({ condition, select: ["id"] }));
