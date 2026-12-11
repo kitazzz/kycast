@@ -24,11 +24,11 @@ type AnyOptions = ReadLockOptions & {
 };
 
 /** 値が undefined の列を取り除く（Kysely も undefined の値は無視する） */
-function definedColumns(input: object): Record<string, unknown> {
+export function definedColumns(input: object): Record<string, unknown> {
   return Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined));
 }
 
-function updateColumns(
+export function updateColumns(
   method: string,
   tableName: string,
   columns: string[],
@@ -42,6 +42,30 @@ function updateColumns(
     );
   }
   return updatable;
+}
+
+/** upsert の競合キー。既定は ["id"]。TailorDB は1列だけ受け付ける */
+export function conflictTarget(tailorDB: boolean, options?: { conflictColumns?: readonly string[] }) {
+  const columns = options?.conflictColumns ?? ["id"];
+  if (tailorDB && columns.length !== 1) {
+    throw new KycastInputError("TailorDB upserts require one conflict column (id or a unique field).");
+  }
+  return columns;
+}
+
+/** bulkUpsert の全行が同じ列を指定していることを確かめる */
+export function sameColumns(tableName: string, rows: readonly Record<string, unknown>[]): void {
+  // 行ごとに列が違うと、列のない行は既定値・NULL で既存行を上書きしてしまう
+  // 列名にカンマ等が含まれても区別できるよう、ソートした配列を JSON で比較する
+  const signature = (r: Record<string, unknown>) => JSON.stringify(Object.keys(r).sort());
+  const signatures = [...new Set(rows.map(signature))].sort();
+  if (signatures.length > 1) {
+    throw new KycastInputError(
+      `bulkUpsert() on table "${tableName}": every row must specify the same columns ` +
+        `(columns with undefined values count as unspecified). Found: ` +
+        signatures.join(" / ")
+    );
+  }
 }
 
 export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
@@ -58,14 +82,6 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
 
   const cached = dbCache.get(tableName);
   if (cached) return cached as TableEnv<DB, TTable>;
-
-  function conflictTarget(options?: AnyOptions) {
-    const columns = options?.conflictColumns ?? ["id"];
-    if (tailorDB && columns.length !== 1) {
-      throw new KycastInputError("TailorDB upserts require one conflict column (id or a unique field).");
-    }
-    return columns;
-  }
 
   const k = db as any;
   function selectRows(options?: ReadLockOptions) {
@@ -130,7 +146,7 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
     },
 
     async upsert(input: object, options?: AnyOptions) {
-      const conflictColumns = conflictTarget(options);
+      const conflictColumns = conflictTarget(tailorDB, options);
       const values = definedColumns(input);
       const columns = updateColumns("upsert", tableName, Object.keys(values), conflictColumns);
       const updateSet = Object.fromEntries(columns.map((c) => [c, values[c]]));
@@ -144,20 +160,9 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
     async bulkUpsert(inputs: readonly object[], options?: AnyOptions) {
       if (inputs.length === 0) return [];
 
-      const conflictColumns = conflictTarget(options);
+      const conflictColumns = conflictTarget(tailorDB, options);
       const rows = inputs.map(definedColumns);
-
-      // 行ごとに列が違うと、列のない行は既定値・NULL で既存行を上書きしてしまう
-      // 列名にカンマ等が含まれても区別できるよう、ソートした配列を JSON で比較する
-      const signature = (r: Record<string, unknown>) => JSON.stringify(Object.keys(r).sort());
-      const signatures = [...new Set(rows.map(signature))].sort();
-      if (signatures.length > 1) {
-        throw new KycastInputError(
-          `bulkUpsert() on table "${tableName}": every row must specify the same columns ` +
-            `(columns with undefined values count as unspecified). Found: ` +
-            signatures.join(" / ")
-        );
-      }
+      sameColumns(tableName, rows);
 
       const columns = updateColumns("bulkUpsert", tableName, Object.keys(rows[0]), conflictColumns);
       const updateSet = Object.fromEntries(
@@ -197,13 +202,21 @@ export type TableEnvs<DB, Names extends readonly unknown[]> = Names extends read
   : unknown;
 
 export function createTable<DB>(db: KyselyDb<DB>, tailorDB = false, record?: KycastRecordOptions) {
+  return tableHelper<DB>((name) => getOrCreateTableEnv(db, name as IdTable<DB>, tailorDB), record);
+}
+
+/**
+ * cast.table() を作る。テーブルごとの env の作り方（SQL / メモリ）だけを差し替えられる。
+ * 記録（record）の包み方はどちらでも同じなので、記録の形式も同じになる。
+ */
+export function tableHelper<DB>(envFor: (name: string) => object, record?: KycastRecordOptions) {
   function table<T extends IdTable<DB>>(name: T): Runner<TableEnv<DB, T>>;
   function table<const Names extends readonly [IdTable<DB>, IdTable<DB>, ...IdTable<DB>[]]>(
     ...names: Names
   ): Runner<TableEnvs<DB, Names>>;
   function table(...names: IdTable<DB>[]): Runner<any> {
     if (names.length === 0) throw new KycastInputError("table() requires at least one table name.");
-    const envs = names.map(name => getOrCreateTableEnv(db, name, tailorDB));
+    const envs = names.map((name) => envFor(name));
     // 1テーブルなら env そのもの、複数なら { テーブル名: env }
     const shape = (list: object[]) =>
       names.length === 1 ? list[0] : Object.fromEntries(names.map((name, i) => [name, list[i]]));

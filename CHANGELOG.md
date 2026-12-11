@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added the in-memory mode. `kycastMemory(initial, options)` returns a `Kycast<DB>` backed by rows in memory, plus `transaction()`, `rows()`, `seed()` and `snapshot()`. Handlers run unchanged in unit tests and in browsers or Web Workers: it uses no driver and no Node.js API. It evaluates the common condition operators with SQL null semantics, emulates transactions, the `forUpdate` guard, the TailorDB input rules and declared `unique` / `required` constraints (`KycastConstraintError`), and writes the same recordings as a database run. `cast.query()` and conditions it cannot evaluate raise `KycastInputError`. A shared contract test suite runs the same scenarios on SQLite, PGlite and the memory mode.
+
 - Added recording and replay. `kycast(db, { record })` writes one JSON log line per callback with the rows it read, the writes it made and its outcome. `replay(recording, run)` runs your code against those lines without a database and rejects with `KycastReplayError` when a read, a write or the outcome differs. `parseRecordings(text)` extracts recordings from log text. See "Recording and replay" in the README for the limits, including that recordings contain row data.
 - Exported the `Kycast<DB>` type for handlers that take `cast` as an argument, and `KycastOptions`.
 

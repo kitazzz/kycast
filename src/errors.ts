@@ -39,3 +39,21 @@ export class KycastReplayError extends Error {
     this.mismatches = mismatches;
   }
 }
+
+/**
+ * kycastMemory() で、宣言された制約（id と unique の重複、required 列の欠落）に反する書き込みをした。
+ * データベースでは一意制約違反や NOT NULL 違反にあたる。
+ */
+export class KycastConstraintError extends Error {
+  readonly table: string;
+  readonly columns: readonly string[];
+  readonly constraint: "unique" | "required";
+
+  constructor(table: string, columns: readonly string[], constraint: "unique" | "required", message: string) {
+    super(message);
+    this.name = "KycastConstraintError";
+    this.table = table;
+    this.columns = columns;
+    this.constraint = constraint;
+  }
+}

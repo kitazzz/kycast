@@ -53,7 +53,7 @@ expect(canShip({ orderStatus: "APPROVED", creditHold: true })).toBe(false)
 expect(canShip({ orderStatus: "PENDING", creditHold: false })).toBe(false)
 ```
 
-Ask the person who owns the shipping rule whether the expected results are right and which cases are missing. A database integration test can check that the handler reads the right customer and holds the locks through the update.
+Ask the person who owns the shipping rule whether the expected results are right and which cases are missing. To run the handler itself on a few test rows, in a unit test or in a browser preview, use the [in-memory mode](#in-memory-mode). A database integration test can check that the handler reads the right customer and holds the locks through the update.
 
 ### Replay production decisions against a change
 
@@ -138,6 +138,7 @@ For table-oriented CRUD, repositories that mostly forward reads and copy fields 
 - **Two levels of access** — `cast.table()` for everyday CRUD; `cast.query()` as an escape hatch with the full Kysely query builder.
 - **Observable** — `kycastLogger()` records every query and every failed query in a structured format, without values by default.
 - **Jigs from production** — `record` logs what each callback read, wrote and returned. `replay()` uses each log line as a test jig: it holds your code to the same inputs and checks that it decides the same way.
+- **Runs without a database** — `kycastMemory()` backs the same `cast` with rows in memory, so unit tests and browser previews run the production handler unchanged.
 
 ## Requirements
 
@@ -151,6 +152,7 @@ For table-oriented CRUD, repositories that mostly forward reads and copy fields 
 | SQLite | CRUD and all four joins. Use SQLite 3.39+ for RIGHT and FULL joins. | Unsupported | SQLite through better-sqlite3 |
 | PostgreSQL | CRUD and all four joins | Supported | PostgreSQL through PGlite in-process. A standalone server connection via pg is outside the current test suite. |
 | TailorDB | CRUD and all four joins with an explicit projection. Upserts take one conflict column. | Supported by the SQL proxy syntax | Official TailorDB dialect with a PGlite-backed client. Hosted SQL proxy and workspace permissions are unverified. |
+| In memory (`kycastMemory`) | CRUD and all four joins. No `cast.query()`. | Accepted inside `memory.transaction()`; `KycastInputError` outside | The same contract tests as SQLite and PGlite |
 
 For TailorDB, see [connection setup and examples](#tailordb). Other Kysely dialects can use `cast.query()` with the SQL features their database supports. The Table API requires `RETURNING` and `ON CONFLICT` and does not support MySQL.
 
@@ -504,6 +506,61 @@ A jig is cut for one part and checks only what is clamped into it. Replay has th
 
 Table API and join recordings name helper calls, not SQL. They keep working when kycast changes the SQL it generates, and a recording made on PostgreSQL or TailorDB replays in a test with no database at all.
 
+## In-memory mode
+
+`kycastMemory()` returns a `Kycast<DB>` backed by rows in memory. A handler that takes `cast` runs unchanged in a unit test, or in a browser tab or Web Worker where an editor tries an AI-written flow on test data. It needs no database, no driver and no Node.js API.
+
+```ts
+import { kycastMemory } from "kycast"
+
+const memory = kycastMemory<DB>({
+  orders: [{ id: "o1", customerId: "c1", status: "APPROVED" }],
+  customers: [{ id: "c1", creditHold: false }],
+})
+
+const shipped = await memory.transaction((cast) => confirmShipment(cast, "o1"))
+
+memory.rows("orders") // [{ id: "o1", customerId: "c1", status: "SHIPPED" }]
+```
+
+Mistakes that a database would reject fail here too, before the code reaches one:
+
+- `forUpdate` on `memory.cast`, outside `memory.transaction()`, raises `KycastInputError`. `confirmShipment(memory.cast, "o1")` fails just as `confirmShipment(kycast(db), "o1")` does.
+- `getOrThrow` and `update` with an unknown id raise `RecordNotFoundError` with `table` and `id`.
+- A callback of `memory.transaction()` that throws leaves no writes behind.
+- With `dialect: "tailordb"`, the [TailorDB](#tailordb) rules for upserts and joins apply.
+- A condition that the memory mode cannot evaluate raises `KycastInputError` instead of matching or skipping rows silently.
+
+| Member | |
+| --- | --- |
+| `cast` | Helpers outside a transaction. Each write applies immediately. |
+| `transaction(fn)` | Runs `fn` with its own `cast`. Its writes become visible when `fn` resolves and are discarded if it throws. Transactions run one at a time. |
+| `rows(table)` | Copies of the table's rows, in insertion order |
+| `snapshot()` | Copies of every table that has rows, to show what a run changed |
+| `seed(table, rows)` | Inserts rows, or replaces them by id, for test setup. Seeds are not recorded. |
+
+| Option | |
+| --- | --- |
+| `dialect: "tailordb"` | Apply the same input rules as `kycast(db, { dialect: "tailordb" })` |
+| `generateId: () => string` | Called when `create`, `upsert` or `seed` has no `id`. Without it, a missing id raises `KycastInputError`. TailorDB generates UUIDs, so `() => crypto.randomUUID()` matches it. |
+| `constraints: { [table]: { unique?, required? } }` | Columns to keep unique (an array of columns for a composite key) and columns that cannot be null. A violation raises `KycastConstraintError`. Without this option only `id` is unique. |
+| `defaults: { [table]: { [column]: value \| () => value } }` | Values for omitted columns, like a column `DEFAULT` |
+| `record` | Write [recordings](#recording-and-replay) in the same format as `kycast(db, { record })`, so a decision made on test data can become a jig |
+
+### What the memory mode emulates
+
+| Area | Behavior |
+| --- | --- |
+| Conditions | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `is`, `is not`, `like`, `not like`, `ilike`, `not ilike`, `between`, `eb.and`, `eb.or`, `eb.not`, column references and values. SQL null semantics apply: `eb("a", "=", null)` matches nothing; use `"is"`. Subqueries, `exists`, functions and raw `sql` raise `KycastInputError`, even on an empty table. So does `in` or `not in` with an empty list, which PostgreSQL rejects. |
+| Comparisons | Numbers numerically (`NaN` equals itself and sorts above every number, as in PostgreSQL), `Date` by time (an ISO string compared with a `Date` is parsed), strings by UTF-16 code unit. Database collations can order strings differently. Comparing values of different types, such as a number and a string, raises `KycastInputError`. |
+| Order | `orderBy` places nulls last in ascending order and first in descending order, as PostgreSQL does. Without `orderBy`, rows come in insertion order; as with SQL, do not rely on it. `limit` must be a non-negative integer: SQLite reads a negative limit as "no limit" and PostgreSQL rejects it, so memory mode raises `KycastInputError`. |
+| Rows | Returned rows are copies: changing them, the input you passed to `create`, or an object returned by a `defaults` factory does not change stored rows. `Date` values and byte arrays, including Node's `Buffer`, keep their class. A column you omit and that has no `defaults` entry is missing from the stored row, not `null`. |
+| Joins | Equality on the two references, with `null` for the missing side of outer joins. Without `select`, both full rows are returned. |
+| `cast.query()` | Raises `KycastInputError`. |
+| Transactions | Each transaction reads its own writes. Code outside it sees them only after commit. If a write outside the transaction took the same `id` or unique key in the meantime, the commit raises `KycastConstraintError` and applies nothing. If it changed or deleted a row that the transaction also wrote, the commit raises `KycastInputError` and applies nothing: a database would make that write wait for the transaction's row lock. Do not call `memory.transaction()` inside another one: it waits for the first to finish, which never happens. |
+
+Use a database when the test is about the database: lock waits and deadlocks, constraints you have not declared (foreign keys, check constraints, column types), collation, SQL functions, generated defaults and `cast.query()`. In Node, PGlite runs PostgreSQL in-process for those tests.
+
 ## API reference
 
 ### `kycast(db, options?)`
@@ -549,6 +606,10 @@ Same callback and optional steps as `cast.table(name)`, with `QueryEnv` (`select
 |--------|-----------|
 | `find` | `({ select: { [table]: columns } }?) => Promise<{ [table]: Row \| null }[]>` |
 
+### `kycastMemory(initial?, options?)`
+
+`initial` maps table names to rows. Returns `{ cast, transaction, rows, seed, snapshot }`; see [In-memory mode](#in-memory-mode) for the members and options. `cast` and the `cast` passed to `transaction()` are `Kycast<DB>`.
+
 ### `replay(recordings, run)`
 
 `recordings` is one `KycastRecording` or an array of them. `run` receives a `Kycast<DB>` backed by the recordings. Returns `Promise<void>`; rejects with `KycastReplayError` on a mismatch.
@@ -570,14 +631,15 @@ Returns the recordings found in log text with one JSON object per line. Lines th
 | Class | When |
 |-------|------|
 | `RecordNotFoundError` | `getOrThrow` / `update` with an unknown id. Extends Kysely's `NoResultError`; has `table` and `id`. |
-| `KycastInputError` | Input that kycast rejects before any SQL is sent: invalid `upsert` / `bulkUpsert` rows, `forUpdate` outside a transaction, an unknown table in a join `select`. |
+| `KycastInputError` | Input that kycast rejects before any SQL is sent: invalid `upsert` / `bulkUpsert` rows, `forUpdate` outside a transaction, an unknown table in a join `select`. In memory mode, also a condition it cannot evaluate and `cast.query()`. |
 | `KycastReplayError` | `replay()` found a difference between the code and the recording; has `mismatches`. |
+| `KycastConstraintError` | `kycastMemory()` only: a write breaks `id` uniqueness or a declared `unique` / `required` constraint. Has `table`, `columns` and `constraint` (`"unique"` or `"required"`). |
 
 ## Development
 
 ```sh
 pnpm install
-pnpm test:run        # tests on SQLite and PostgreSQL (PGlite)
+pnpm test:run        # tests on SQLite, PostgreSQL (PGlite) and the in-memory mode
 pnpm typecheck       # includes type-level tests
 pnpm build           # CJS + ESM
 pnpm check:package   # pack, then install into clean ESM/CJS projects and type-check

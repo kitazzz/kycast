@@ -1,7 +1,19 @@
 export { kycast } from "./kycast.js";
 export type { Kycast, KycastOptions } from "./kycast.js";
 export { kycastLogger } from "./logger.js";
-export { KycastInputError, KycastReplayError, RecordNotFoundError } from "./errors.js";
+export {
+  KycastConstraintError,
+  KycastInputError,
+  KycastReplayError,
+  RecordNotFoundError,
+} from "./errors.js";
+export { kycastMemory } from "./memory.js";
+export type {
+  KycastMemory,
+  KycastMemoryConstraints,
+  KycastMemoryDefaults,
+  KycastMemoryOptions,
+} from "./memory.js";
 export { parseRecordings } from "./record.js";
 export type {
   KycastRecordedCall,

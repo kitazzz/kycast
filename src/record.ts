@@ -139,7 +139,10 @@ export function encode(value: unknown): unknown {
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     const encoded = encode(item);
-    if (encoded !== undefined) out[key] = encoded;
+    // "__proto__" も通常のキーとして残す（代入だとプロトタイプの変更になり、キーが消える）
+    if (encoded !== undefined) {
+      Object.defineProperty(out, key, { value: encoded, enumerable: true, writable: true, configurable: true });
+    }
   }
   // JSON 列の値が偶然タグと同じ形でも、復元時に取り違えないよう包む
   const keys = Object.keys(out);
