@@ -1,7 +1,7 @@
 // kycastMemory(): データベースの代わりにメモリ上の行を読み書きする Kycast<DB>。
 // Node.js の API にも kysely 以外のパッケージにも依存しないので、ブラウザや Web Worker でも動く。
 import type { Insertable } from "kysely";
-import { compareForOrder, compileCondition, sameValue } from "./condition.js";
+import { compareForOrder, compileCondition, display, sameValue } from "./condition.js";
 import { KycastConstraintError, KycastInputError, RecordNotFoundError } from "./errors.js";
 import { joinHelper, joinSides, requireJoinSelect, type JoinFind, type Kind } from "./join.js";
 import type { Kycast } from "./kycast.js";
@@ -61,7 +61,24 @@ interface Context {
   record?: KycastRecordOptions;
 }
 
-const clone = <T>(value: T): T => structuredClone(value);
+/**
+ * 行の値を複製する。Date と、Buffer を含むバイト列は同じクラスのまま複製する
+ * （structuredClone は Buffer を Uint8Array に変えてしまう）。
+ */
+function clone<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return new Date(value.getTime()) as T;
+  if (value instanceof Uint8Array) {
+    const type = value.constructor as { from?: (bytes: Uint8Array) => Uint8Array };
+    return (typeof type.from === "function" ? type.from(value) : Uint8Array.from(value)) as T;
+  }
+  if (Array.isArray(value)) return value.map(clone) as T;
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clone(v)])) as T;
+  }
+  return structuredClone(value);
+}
 
 // --- 状態 ---
 
@@ -86,6 +103,9 @@ class Store implements View {
   }
 }
 
+/** 確定時の制約検査。idTaken は、このトランザクションが作った id をその間に別の書き込みが使ったこと */
+type CommitCheck = (table: string, rows: Rows, row: Values, idTaken: boolean) => void;
+
 /**
  * トランザクション中の状態。最初に書き込んだときにテーブルを写し、以降はその写しを読み書きする。
  * 確定時は、このトランザクションが変えた行だけをストアに反映する。
@@ -93,6 +113,8 @@ class Store implements View {
 class TransactionView implements View {
   readonly inTransaction = true;
   readonly #copies = new Map<string, Rows>();
+  /** 最初に書き込む直前のテーブル。どの id をこのトランザクションが新しく作ったかの判定に使う */
+  readonly #bases = new Map<string, Rows>();
   readonly #touched = new Map<string, Set<string>>();
   #finished = false;
 
@@ -113,24 +135,37 @@ class TransactionView implements View {
 
   write(table: string, rows: Rows, touched: ReadonlySet<string>): void {
     this.#check();
+    if (!this.#bases.has(table)) this.#bases.set(table, this.store.read(table));
     this.#copies.set(table, rows);
     const ids = this.#touched.get(table) ?? new Set();
     for (const id of touched) ids.add(id);
     this.#touched.set(table, ids);
   }
 
-  commit(): void {
+  /**
+   * 変えた行をストアに反映する。トランザクションの外の書き込みと id や一意キーが衝突したら、
+   * どのテーブルにも反映せずに投げる（データベースでは確定前に一意制約違反になる）。
+   */
+  commit(check: CommitCheck): void {
     this.#check();
+    const results = new Map<string, Rows>();
     for (const [table, ids] of this.#touched) {
       const copy = this.#copies.get(table)!;
-      const rows = new Map(this.store.read(table));
+      const base = this.#bases.get(table)!;
+      const current = this.store.read(table);
+      const rows = new Map(current);
       for (const id of ids) {
         const row = copy.get(id);
         if (row) rows.set(id, row);
         else rows.delete(id);
       }
-      this.store.write(table, rows);
+      for (const id of ids) {
+        const row = copy.get(id);
+        if (row) check(table, rows, row, !base.has(id) && current.has(id));
+      }
+      results.set(table, rows);
     }
+    for (const [table, rows] of results) this.store.write(table, rows);
   }
 
   finish(): void {
@@ -179,7 +214,7 @@ class MemoryTable {
   newRow(method: string, input: Values): Values {
     const row: Values = {};
     for (const [column, value] of Object.entries(this.ctx.defaults[this.name] ?? {})) {
-      if (input[column] === undefined) row[column] = typeof value === "function" ? value() : clone(value);
+      if (input[column] === undefined) row[column] = clone(typeof value === "function" ? value() : value);
     }
     Object.assign(row, clone(input));
     if (row.id === undefined) {
@@ -193,13 +228,12 @@ class MemoryTable {
     return row;
   }
 
-  /** 制約を確かめる。replacing は置き換える前の行の id（新しい行なら undefined） */
-  check(draft: Rows, row: Values, replacing?: string): void {
+  /** 必須の列と id の型を確かめる */
+  checkRequired(row: Values): void {
     if (typeof row.id !== "string") {
       throw new KycastInputError(`Table "${this.name}": id must be a string in memory mode, but got ${typeof row.id}.`);
     }
-    const { required = [], unique = [] } = this.ctx.constraints[this.name] ?? {};
-    for (const column of required) {
+    for (const column of this.ctx.constraints[this.name]?.required ?? []) {
       if (row[column] === null || row[column] === undefined) {
         throw new KycastConstraintError(
           this.name, [column], "required",
@@ -207,7 +241,13 @@ class MemoryTable {
         );
       }
     }
-    if (row.id !== replacing && draft.has(row.id)) this.duplicate(["id"], row);
+  }
+
+  /** 制約を確かめる。replacing は置き換える前の行の id（新しい行なら undefined） */
+  check(draft: Rows, row: Values, replacing?: string): void {
+    this.checkRequired(row);
+    const unique = this.ctx.constraints[this.name]?.unique ?? [];
+    if (row.id !== replacing && draft.has(row.id as string)) this.duplicate(["id"], row);
     for (const entry of unique) {
       const columns = typeof entry === "string" ? [entry] : [...entry];
       if (columns.some((c) => row[c] === null || row[c] === undefined)) continue;
@@ -219,7 +259,7 @@ class MemoryTable {
   }
 
   duplicate(columns: string[], row: Values): never {
-    const key = columns.map((c) => `${c}=${JSON.stringify(row[c])}`).join(", ");
+    const key = columns.map((c) => `${c}=${display(row[c])}`).join(", ");
     throw new KycastConstraintError(
       this.name, columns, "unique",
       `Duplicate key in table "${this.name}": a row with ${key} already exists.`
@@ -227,7 +267,11 @@ class MemoryTable {
   }
 
   insert(draft: Rows, touch: (id: string) => void, method: string, input: Values): Values {
-    const row = this.newRow(method, input);
+    return this.add(draft, touch, this.newRow(method, input));
+  }
+
+  /** newRow() で作った行を追加する */
+  add(draft: Rows, touch: (id: string) => void, row: Values): Values {
     this.check(draft, row);
     draft.set(row.id as string, row);
     touch(row.id as string);
@@ -261,20 +305,37 @@ class MemoryTable {
     }
   }
 
+  /**
+   * INSERT ... ON CONFLICT DO UPDATE と同じ順で処理する: 既定値と id を補った挿入候補を作り、
+   * 必須の列を確かめてから、候補の値で競合する行を探す。競合したら入力の列だけで更新する。
+   * affected を渡すと（bulkUpsert）、同じ呼び出しで既に書いた行を再び書き換える入力を拒否する。
+   */
   upsertRow(
     draft: Rows,
     touch: (id: string) => void,
     method: string,
     values: Values,
     conflictColumns: readonly string[],
-    updatable: readonly string[]
+    updatable: readonly string[],
+    affected?: Set<string>
   ): Values {
-    const complete = conflictColumns.every((c) => values[c] !== null && values[c] !== undefined);
+    const candidate = this.newRow(method, values);
+    this.checkRequired(candidate);
+    const complete = conflictColumns.every((c) => candidate[c] !== null && candidate[c] !== undefined);
     const existing = complete
-      ? [...draft.values()].find((row) => conflictColumns.every((c) => sameValue(row[c], values[c])))
+      ? [...draft.values()].find((row) => conflictColumns.every((c) => sameValue(row[c], candidate[c])))
       : undefined;
-    if (!existing) return this.insert(draft, touch, method, values);
-    return this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, values[c]])));
+    if (existing && affected?.has(existing.id as string)) {
+      throw new KycastInputError(
+        `${method}() on table "${this.name}": two input rows have the same conflict key ` +
+          `[${conflictColumns.join(", ")}]. Each row can be inserted or updated only once per call.`
+      );
+    }
+    const row = existing
+      ? this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, values[c]])))
+      : this.add(draft, touch, candidate);
+    affected?.add(row.id as string);
+    return row;
   }
 }
 
@@ -307,15 +368,13 @@ function tableEnv(table: MemoryTable, name: string, ctx: Context) {
     table.lock(options);
     let rows = table.rows();
     if (options?.condition) {
-      const test = compileCondition(options.condition);
-      rows = rows.filter((row) =>
-        test((owner, column) => {
-          if (owner !== undefined && owner !== name) {
-            throw new KycastInputError(`The condition refers to "${owner}.${column}", but this reads table "${name}".`);
-          }
-          return row[column] ?? null;
-        }) === true
-      );
+      // 行がなくても、評価できない式や別テーブルの列は compileCondition の時点で拒否される
+      const test = compileCondition(options.condition, (owner, column) => {
+        if (owner !== undefined && owner !== name) {
+          throw new KycastInputError(`The condition refers to "${owner}.${column}", but this reads table "${name}".`);
+        }
+      });
+      rows = rows.filter((row) => test((_owner, column) => row[column] ?? null) === true);
     }
     return sortRows(rows, options?.orderBy);
   };
@@ -384,17 +443,9 @@ function tableEnv(table: MemoryTable, name: string, ctx: Context) {
       const results = table.write((draft, touch) => {
         // PostgreSQL と同じく、1回の呼び出しで同じ行を2度書き換える入力は拒否する
         const affected = new Set<string>();
-        return rows.map((values) => {
-          const row = table.upsertRow(draft, touch, "bulkUpsert", values, conflictColumns, updatable);
-          if (affected.has(row.id as string)) {
-            throw new KycastInputError(
-              `bulkUpsert() on table "${name}": two input rows have the same conflict key ` +
-                `[${conflictColumns.join(", ")}]. Each row can be inserted or updated only once per call.`
-            );
-          }
-          affected.add(row.id as string);
-          return row;
-        });
+        return rows.map((values) =>
+          table.upsertRow(draft, touch, "bulkUpsert", values, conflictColumns, updatable, affected)
+        );
       });
       return results.map((row) => project(row, options?.returning));
     },
@@ -498,7 +549,11 @@ export function kycastMemory<DB>(
         const view = new TransactionView(store);
         try {
           const result = await fn(createCast<DB>(view, ctx));
-          view.commit();
+          view.commit((table, rows, row, idTaken) => {
+            const t = new MemoryTable(table, store, ctx);
+            if (idTaken) t.duplicate(["id"], row);
+            t.check(rows, row, row.id as string);
+          });
           return result;
         } finally {
           view.finish();

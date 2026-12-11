@@ -552,12 +552,12 @@ Mistakes that a database would reject fail here too, before the code reaches one
 | Area | Behavior |
 | --- | --- |
 | Conditions | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `is`, `is not`, `like`, `not like`, `ilike`, `not ilike`, `between`, `eb.and`, `eb.or`, `eb.not`, column references and values. SQL null semantics apply: `eb("a", "=", null)` matches nothing; use `"is"`. Subqueries, `exists`, functions and raw `sql` raise `KycastInputError`. |
-| Comparisons | Numbers numerically, `Date` by time (an ISO string compared with a `Date` is parsed), strings by UTF-16 code unit. Database collations can order strings differently. Comparing values of different types, such as a number and a string, raises `KycastInputError`. |
+| Comparisons | Numbers numerically (`NaN` equals itself and sorts above every number, as in PostgreSQL), `Date` by time (an ISO string compared with a `Date` is parsed), strings by UTF-16 code unit. Database collations can order strings differently. Comparing values of different types, such as a number and a string, raises `KycastInputError`. |
 | Order | `orderBy` places nulls last in ascending order and first in descending order, as PostgreSQL does. Without `orderBy`, rows come in insertion order; as with SQL, do not rely on it. |
-| Rows | Returned rows are copies (`structuredClone`): changing them, or the input you passed to `create`, does not change stored rows. A column you omit and that has no `defaults` entry is missing from the stored row, not `null`. |
+| Rows | Returned rows are copies: changing them, the input you passed to `create`, or an object returned by a `defaults` factory does not change stored rows. `Date` values and byte arrays, including Node's `Buffer`, keep their class. A column you omit and that has no `defaults` entry is missing from the stored row, not `null`. |
 | Joins | Equality on the two references, with `null` for the missing side of outer joins. Without `select`, both full rows are returned. |
 | `cast.query()` | Raises `KycastInputError`. |
-| Transactions | Each transaction reads its own writes. Code outside it sees them only after commit. Do not call `memory.transaction()` inside another one: it waits for the first to finish, which never happens. |
+| Transactions | Each transaction reads its own writes. Code outside it sees them only after commit. If a write outside the transaction took the same `id` or unique key in the meantime, the commit raises `KycastConstraintError` and applies nothing. Do not call `memory.transaction()` inside another one: it waits for the first to finish, which never happens. |
 
 Use a database when the test is about the database: lock waits and deadlocks, constraints you have not declared (foreign keys, check constraints, column types), collation, SQL functions, generated defaults and `cast.query()`. In Node, PGlite runs PostgreSQL in-process for those tests.
 

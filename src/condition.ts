@@ -2,7 +2,7 @@
 // SQL の三値論理に従い、比較の結果は true / false / null（不明）になる。
 import { expressionBuilder, type OperationNode } from "kysely";
 import { KycastInputError } from "./errors.js";
-import { stable } from "./record.js";
+import { encode, stable } from "./record.js";
 
 type Truth = boolean | null;
 type AnyNode = OperationNode & Record<string, any>;
@@ -17,12 +17,65 @@ function unsupported(what: string): never {
   );
 }
 
-/** condition コールバックを、行ごとに評価できる関数にする */
+/**
+ * condition コールバックを、行ごとに評価できる関数にする。
+ * 評価できない式は、行が1件もなくてもここで KycastInputError にする。
+ * onReference は式に現れる列参照ごとに呼ばれる（参照先のテーブルの検査に使う）。
+ */
 export function compileCondition(
-  condition: (eb: any) => { toOperationNode(): OperationNode }
+  condition: (eb: any) => { toOperationNode(): OperationNode },
+  onReference: ResolveColumn = () => undefined
 ): (resolve: ResolveColumn) => Truth {
-  const node = condition(expressionBuilder()).toOperationNode();
-  return (resolve) => truth(evaluate(node as AnyNode, resolve), "A condition");
+  const node = condition(expressionBuilder()).toOperationNode() as AnyNode;
+  validate(node, onReference);
+  return (resolve) => truth(evaluate(node, resolve), "A condition");
+}
+
+const LOGICAL = new Set(["not"]);
+const BINARY = new Set([
+  "=", "==", "!=", "<>", "<", "<=", ">", ">=", "in", "not in", "between", "not between",
+  "is", "is not", "like", "not like", "ilike", "not ilike",
+]);
+
+/** 式の形だけを検査する（値に依存する検査は evaluate で行う） */
+function validate(node: AnyNode, onReference: ResolveColumn): void {
+  switch (node.kind) {
+    case "ValueNode":
+      return;
+    case "ReferenceNode":
+      if (node.column.kind !== "ColumnNode") unsupported(`The reference ${node.column.kind}`);
+      onReference(node.table ? tableName(node.table) : undefined, node.column.column.name);
+      return;
+    case "ParensNode":
+      return validate(node.node, onReference);
+    case "AndNode":
+    case "OrNode":
+      validate(node.left, onReference);
+      return validate(node.right, onReference);
+    case "UnaryOperationNode":
+      if (!LOGICAL.has(node.operator.operator)) unsupported(`The operator "${node.operator.operator}"`);
+      return validate(node.operand, onReference);
+    case "BinaryOperationNode": {
+      const operator: string = node.operator.operator;
+      if (!BINARY.has(operator)) unsupported(`The operator "${operator}"`);
+      validate(node.leftOperand, onReference);
+      const right: AnyNode = node.rightOperand;
+      if (operator.endsWith("in") && !operator.endsWith("like")) {
+        if (right.kind === "PrimitiveValueListNode") return;
+        if (right.kind !== "ValueListNode") unsupported(`${right.kind} as the right side of "in"`);
+        for (const value of right.values) validate(value, onReference);
+        return;
+      }
+      if (operator.endsWith("between")) {
+        if (right.kind !== "AndNode") unsupported(`${right.kind} as the range of "between"`);
+        validate(right.left, onReference);
+        return validate(right.right, onReference);
+      }
+      return validate(right, onReference);
+    }
+    default:
+      unsupported(`${node.kind} in a condition`);
+  }
 }
 
 function truth(value: unknown, where: string): Truth {
@@ -177,11 +230,22 @@ function likePattern(pattern: string, insensitive: boolean): RegExp {
 
 const escapeRegExp = (ch: string) => ch.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
+/** エラーメッセージ用の値の表記。bigint など JSON にできない値でも失敗しない */
+export function display(value: unknown): string {
+  if (typeof value === "bigint") return `${value}n`;
+  if (typeof value === "number") return String(value);
+  try {
+    return String(stable(encode(value)));
+  } catch {
+    return String(value);
+  }
+}
+
 function describe(value: unknown): string {
   if (value instanceof Date) return "a Date";
   if (value instanceof Uint8Array) return "a byte array";
   if (value === null || value === undefined) return "null";
-  return `${typeof value === "object" ? "an object" : `a ${typeof value}`} (${String(stable(value)).slice(0, 40)})`;
+  return `${typeof value === "object" ? "an object" : `a ${typeof value}`} (${display(value).slice(0, 40)})`;
 }
 
 type Kind = "number" | "string" | "boolean" | "bytes" | "json";
@@ -222,8 +286,13 @@ export function compareValues(a: unknown, b: unknown): number {
     throw new KycastInputError(`Cannot compare ${describe(a)} with ${describe(b)} in memory mode.`);
   }
   switch (kind) {
-    case "number":
+    case "number": {
+      // PostgreSQL と同じく、NaN は自身と等しく、どの数より大きい
+      const aNaN = typeof a === "number" && Number.isNaN(a);
+      const bNaN = typeof b === "number" && Number.isNaN(b);
+      if (aNaN || bNaN) return aNaN === bNaN ? 0 : aNaN ? 1 : -1;
       return sign(a as number, b as number);
+    }
     case "string":
       return sign(a as string, b as string);
     case "boolean":
@@ -235,7 +304,7 @@ export function compareValues(a: unknown, b: unknown): number {
       return sign(x.length, y.length);
     }
     default:
-      return sign(stable(a) ?? "", stable(b) ?? "");
+      return sign(stable(encode(a)) ?? "", stable(encode(b)) ?? "");
   }
 }
 
