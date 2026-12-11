@@ -156,8 +156,18 @@ class TransactionView implements View {
       const rows = new Map(current);
       for (const id of ids) {
         const row = copy.get(id);
+        const before = base.get(id);
+        // 既存の行を変えた・消したのに、その間に外で書き換えられていたら、行ごと上書きして外の変更を消してしまう
+        if (before !== undefined && current.get(id) !== before) {
+          throw new KycastInputError(
+            `Row "${id}" in table "${table}" was changed outside this memory transaction before it committed. ` +
+              "A database would make that write wait for the transaction's row lock, or deadlock when the " +
+              "transaction awaits it. Do not write rows through memory.cast that a running transaction also writes."
+          );
+        }
         if (row) rows.set(id, row);
-        else rows.delete(id);
+        // トランザクションの中で作って消した id は、外で作られた同じ id の行に触れない
+        else if (before !== undefined) rows.delete(id);
       }
       for (const id of ids) {
         const row = copy.get(id);
@@ -395,7 +405,15 @@ function tableEnv(table: MemoryTable, name: string, ctx: Context) {
 
     async find(options?: FindOptions) {
       const rows = filter(options);
-      const limited = options?.limit === undefined ? rows : rows.slice(0, Math.max(0, options.limit));
+      const limit = options?.limit;
+      if (limit !== undefined && !(Number.isInteger(limit) && limit >= 0)) {
+        // SQLite は負の値を「無制限」、PostgreSQL はエラーとして扱う。どちらかに黙って合わせない
+        throw new KycastInputError(
+          `find() on table "${name}": limit must be a non-negative integer, but got ${limit}. ` +
+            "Omit limit to read every matching row."
+        );
+      }
+      const limited = limit === undefined ? rows : rows.slice(0, limit);
       return limited.map((row) => project(row, options?.select));
     },
 

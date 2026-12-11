@@ -219,6 +219,32 @@ describe("kycastMemory()", () => {
         .rejects.toThrow(/refers to "customers.id"/);
     });
 
+    it.each(["in", "not in"] as const)("rejects %s with an empty list, which PostgreSQL rejects", async (operator) => {
+      const empty = kycastMemory<DB>().cast.table("orders");
+      await expect(empty(({ find }) => find({ condition: (eb) => eb("id", operator, []) }))).rejects.toThrow(
+        `"${operator}" with an empty list`
+      );
+    });
+
+    it("keeps __proto__ keys when comparing JSON values", async () => {
+      const meta = JSON.parse('{"__proto__":{"tags":["x"]}}');
+      const m = kycastMemory<DB>(
+        { docs: [{ id: "d1", meta }, { id: "d2", meta: {} as DB["docs"]["meta"] }] },
+        { constraints: { docs: { unique: ["meta"] } } }
+      );
+      const ids = await m.cast.table("docs")(async ({ find }) =>
+        (await find({ condition: (eb) => eb("meta", "=", {} as any), select: ["id"] })).map((r) => r.id)
+      );
+      expect(ids).toEqual(["d2"]);
+      expect(Object.keys(m.rows("docs")[0].meta)).toEqual(["__proto__"]);
+    });
+
+    it.each([-1, 1.5, NaN])("rejects limit %s instead of guessing what it means", async (limit) => {
+      await expect(seed().cast.table("orders")(({ find }) => find({ limit }))).rejects.toThrow(
+        "limit must be a non-negative integer"
+      );
+    });
+
     it("treats NaN as equal to itself and greater than every number, as PostgreSQL does", async () => {
       const members = kycastMemory<DB>({
         members: [
@@ -304,6 +330,32 @@ describe("kycastMemory()", () => {
       expect(memory.rows("customers").map((c) => c.id)).toEqual(["c1", outside.id]);
       expect(memory.rows("customers")[1].email).toBe(outside.email);
       expect(memory.rows("orders")).toEqual([]);
+    });
+
+    it.each([
+      ["updates", (cast: Kycast<DB>) => cast.table("customers")(({ update }) => update("c1", { creditHold: true }))],
+      ["deletes", (cast: Kycast<DB>) => cast.table("customers")(({ delete: del }) => del("c1"))],
+    ])("rejects the commit when the transaction %s a row that changed outside it", async (_label, write) => {
+      const memory = kycastMemory<DB>({ customers: [{ id: "c1", email: "a@example.com", creditHold: false }] });
+      const commit = memory.transaction(async (cast) => {
+        await write(cast);
+        await memory.cast.table("customers")(({ update }) => update("c1", { email: "outside@example.com" }));
+      });
+      await expect(commit).rejects.toBeInstanceOf(KycastInputError);
+      await expect(commit).rejects.toThrow(/changed outside this memory transaction/);
+      // 外の更新は消えずに残る
+      expect(memory.rows("customers")).toEqual([{ id: "c1", email: "outside@example.com", creditHold: false }]);
+    });
+
+    it("leaves a row created outside alone when the transaction created and deleted the same id", async () => {
+      const memory = kycastMemory<DB>();
+      await memory.transaction(async (cast) => {
+        const customers = cast.table("customers");
+        await customers(({ create }) => create({ id: "c2", email: "temp", creditHold: false }));
+        await customers(({ delete: del }) => del("c2"));
+        await memory.cast.table("customers")(({ create }) => create({ id: "c2", email: "outside", creditHold: false }));
+      });
+      expect(memory.rows("customers")).toEqual([{ id: "c2", email: "outside", creditHold: false }]);
     });
 
     it("runs transactions one at a time", async () => {

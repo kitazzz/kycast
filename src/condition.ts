@@ -61,8 +61,16 @@ function validate(node: AnyNode, onReference: ResolveColumn): void {
       validate(node.leftOperand, onReference);
       const right: AnyNode = node.rightOperand;
       if (operator.endsWith("in") && !operator.endsWith("like")) {
+        if (right.kind !== "PrimitiveValueListNode" && right.kind !== "ValueListNode") {
+          unsupported(`${right.kind} as the right side of "in"`);
+        }
+        // Kysely は空のリストを "in ()" にし、PostgreSQL はそれを構文エラーにする
+        if (right.values.length === 0) {
+          throw new KycastInputError(
+            `"${operator}" with an empty list fails on PostgreSQL. Handle the empty case before building the condition.`
+          );
+        }
         if (right.kind === "PrimitiveValueListNode") return;
-        if (right.kind !== "ValueListNode") unsupported(`${right.kind} as the right side of "in"`);
         for (const value of right.values) validate(value, onReference);
         return;
       }
