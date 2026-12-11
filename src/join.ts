@@ -4,7 +4,7 @@ import { recordSession, trackCalls, type KycastRecordOptions } from "./record.js
 import { runner, sessionRunner, type Runner } from "./runner.js";
 import type { ColumnOf, IdTable, KyselyDb, PickedRow, Row } from "./types.js";
 
-type Kind = "innerJoin" | "leftJoin" | "rightJoin" | "fullJoin";
+export type Kind = "innerJoin" | "leftJoin" | "rightJoin" | "fullJoin";
 /**
  * 結合キーに使える列。"orders.a.b" はスキーマ付きテーブル "orders.a" の列 "b" と区別できないため、
  * "." を含む列名は結合キーから外す（select では指定できる）。
@@ -45,50 +45,81 @@ export interface JoinEnv<DB, L extends keyof DB, R extends keyof DB, J extends K
   ): Promise<Joined<DB, Pair<L, R>, J, S>>;
 }
 
-export function createJoin<DB, J extends Kind>(
-  db: KyselyDb<DB>, kind: J, tailorDB = false, record?: KycastRecordOptions
+export type JoinSelect = Record<string, readonly string[]>;
+export type JoinFind = (options?: { select: JoinSelect }) => Promise<Record<string, unknown>[]>;
+
+/** "table.column" の参照から、結合する2つのテーブル名を取り出す */
+export function joinTables(leftRef: string, rightRef: string): [string, string] {
+  const [left, right] = [leftRef, rightRef].map(ref => ref.slice(0, ref.lastIndexOf(".")));
+  if (left === right) throw new KycastInputError("Join helpers require two different tables.");
+  return [left, right];
+}
+
+/** TailorDB はメタデータを読めないので、列の明示を求める */
+export function requireJoinSelect(tailorDB: boolean, options?: { select?: JoinSelect }): void {
+  if (tailorDB && !options?.select) {
+    throw new KycastInputError("TailorDB joins require an explicit select. Specify the columns for each table.");
+  }
+}
+
+/** select を検証し、[テーブル, 列] の組にする */
+export function joinSides(tables: readonly string[], fields: JoinSelect): [string, readonly string[]][] {
+  const sides = Object.entries(fields);
+  if (!sides.length) throw new KycastInputError("Select columns from at least one joined table.");
+  for (const [table, columns] of sides) {
+    if (!tables.includes(table)) throw new KycastInputError(`Unknown joined table: ${table}`);
+    if (!Array.isArray(columns)) {
+      throw new KycastInputError(`select.${table} must be an array of column names.`);
+    }
+  }
+  return sides;
+}
+
+/**
+ * 結合ヘルパーを作る。find の実装（SQL / メモリ）だけを差し替えられる。
+ * 記録の包み方はどちらでも同じなので、記録の形式も同じになる。
+ */
+export function joinHelper<DB, J extends Kind>(
+  kind: J,
+  makeFind: (tables: [string, string], refs: [string, string]) => JoinFind,
+  record?: KycastRecordOptions
 ) {
   return function join<A extends Ref<DB>, B extends Exclude<Ref<DB>, `${Owner<DB, A>}.${string}`>>(
     leftRef: A, rightRef: B
   ): Runner<JoinEnv<DB, Owner<DB, A>, Owner<DB, B>, J>> {
-    const tables = [leftRef, rightRef].map(ref => ref.slice(0, ref.lastIndexOf(".")));
-    const [left, right] = tables;
-    if (left === right) throw new KycastInputError("Join helpers require two different tables.");
-
-    async function find(options?: { select: Record<string, readonly string[]> }) {
-      if (tailorDB && !options?.select) {
-        throw new KycastInputError("TailorDB joins require an explicit select. Specify the columns for each table.");
-      }
-      const fields = options?.select ?? await allColumns(db, tables);
-      const sides = Object.entries(fields);
-      if (!sides.length) throw new KycastInputError("Select columns from at least one joined table.");
-      let query = (db as any).selectFrom(left)[kind](right, leftRef, rightRef);
-      // Read the id separately so a missing row differs from a row of selected NULLs.
-      for (const [i, [table, columns]] of sides.entries()) {
-        if (!tables.includes(table)) throw new KycastInputError(`Unknown joined table: ${table}`);
-        if (!Array.isArray(columns)) {
-          throw new KycastInputError(`select.${table} must be an array of column names.`);
-        }
-        query = query.select(column(table, "id").as(`present${i}`));
-        columns.forEach((name, j) => {
-          query = query.select(column(table, name).as(`field${i}x${j}`));
-        });
-      }
-      const rows: Record<string, unknown>[] = await query.execute();
-      return rows.map(row => Object.fromEntries(sides.map(([table, columns], i) => [
-        table, row[`present${i}`] == null ? null : Object.fromEntries(
-          columns.map((name, j) => [name, row[`field${i}x${j}`]])
-        ),
-      ])));
-    }
+    const find = makeFind(joinTables(leftRef, rightRef), [leftRef, rightRef]);
     type Env = JoinEnv<DB, Owner<DB, A>, Owner<DB, B>, J>;
-    if (!record) return runner({ find } as Env);
+    if (!record) return runner({ find } as unknown as Env);
 
     return sessionRunner(() => {
       const session = recordSession(record, { kind, on: [leftRef, rightRef] });
-      return { env: trackCalls(session.calls, { find }) as Env, settle: session.settle };
+      return { env: trackCalls(session.calls, { find }) as unknown as Env, settle: session.settle };
     });
   };
+}
+
+export function createJoin<DB, J extends Kind>(
+  db: KyselyDb<DB>, kind: J, tailorDB = false, record?: KycastRecordOptions
+) {
+  return joinHelper<DB, J>(kind, ([left, right], [leftRef, rightRef]) => async (options) => {
+    requireJoinSelect(tailorDB, options);
+    const tables = [left, right];
+    const sides = joinSides(tables, options?.select ?? await allColumns(db, tables));
+    let query = (db as any).selectFrom(left)[kind](right, leftRef, rightRef);
+    // Read the id separately so a missing row differs from a row of selected NULLs.
+    for (const [i, [table, columns]] of sides.entries()) {
+      query = query.select(column(table, "id").as(`present${i}`));
+      columns.forEach((name, j) => {
+        query = query.select(column(table, name).as(`field${i}x${j}`));
+      });
+    }
+    const rows: Record<string, unknown>[] = await query.execute();
+    return rows.map(row => Object.fromEntries(sides.map(([table, columns], i) => [
+      table, row[`present${i}`] == null ? null : Object.fromEntries(
+        columns.map((name, j) => [name, row[`field${i}x${j}`]])
+      ),
+    ])));
+  }, record);
 }
 
 /**
