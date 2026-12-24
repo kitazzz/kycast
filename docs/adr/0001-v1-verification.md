@@ -17,10 +17,11 @@ each replay successfully while jointly overselling the stock.
 
 ## Decision
 
-Ship **TypeScript flow definitions and recording, strict replay, then focused
-lint rules**. Add CLI support alongside each capability. Keep Quint, MoonBit
-and Wasm in an independent alpha track. These are design decisions for v1.
-The proposed API and commands below are unavailable in v0.2.0.
+Ship **TypeScript flows and recording, strict replay with a check for
+unguarded writes, then lint and static inspection**. Add CLI support
+alongside each capability. Keep Quint, MoonBit and Wasm in an independent
+alpha track. The new API and commands in this proposal are unavailable
+in v0.2.0.
 
 ### 1. Define a flow before binding it to a transaction
 
@@ -28,7 +29,7 @@ The proposed API and commands below are unavailable in v0.2.0.
 const placeOrder = flow("placeOrder")
   .table("stocks", "orders")
   .read("stock", loadStock)
-  .decide("accept", planOrder)
+  .decide("plan", planOrder)
   .write("save", saveOrder)
 
 const outcome = await db.transaction().execute(tx =>
@@ -42,9 +43,9 @@ Use the ID pair to join lint, recordings and reports. Store the definition
 revision separately. Renaming a function or moving a file preserves identity.
 Changing an ID requires an explicit mapping to compare old evidence.
 
-Construction performs no I/O. `kycast inspect placeOrder` reads declarations
-and types statically, without importing application modules or executing a
-factory with a dummy database. Report dynamic references as unresolved.
+Construction performs no I/O. Validate IDs when defining and registering
+flows. Recording and replay use the IDs supplied at runtime. Neither
+requires a source parser.
 
 Start with a read or decision. The first stage receives the request. Later
 stages receive only the previous result, so carry needed facts forward
@@ -64,17 +65,25 @@ lock lifetime and retries. A read-only flow may finish after a read.
 ### Separate business rejection from execution failure
 
 ```ts
-type Decision<T, Code extends string> =
+type Decision<T, Code extends string, Detail = unknown> =
   | { kind: "accepted", value: T }
-  | { kind: "rejected", code: Code }
+  | { kind: "rejected", code: Code, detail?: Detail }
 
 function planOrder({ stock, request }: Facts) {
   if (!stock) return reject("UnknownStock")
   const remaining = stock.available - request.quantity
-  if (remaining < stock.safety) return reject("InsufficientStock")
-  return accept({ request, remaining })
+  if (remaining < stock.safety) {
+    return reject("InsufficientStock", {
+      stockId: request.stockId,
+      shortBy: stock.safety - remaining,
+    })
+  }
+  return accept({ request, remaining, version: stock.version })
 }
 ```
+
+Use the code for classification and optional typed detail for facts such
+as the affected line and shortage. Only retain approved detail fields.
 
 An accepted decision passes its value to the next stage. A rejection ends
 the flow without invoking later stages. Return the final success value or
@@ -86,12 +95,56 @@ transaction. If rejection must abort a larger operation, the caller must
 abort that transaction. Keep the flow outcome and external commit outcome
 separate. Record the latter as unknown until the caller supplies it.
 
+### Protect a read followed by a write
+
+The [current table helper](../../src/types.ts) accepts a returning projection
+on `update`. It has no predicate or arithmetic-update API. The conditional
+[reservation example](../../src/reservation.test.ts) uses `cast.query()`.
+Raw Kysely operations are outside a flow's write helpers.
+
+Adopt two strategies for the v1 flow API.
+
+- On PostgreSQL and TailorDB, read an existing row with `forUpdate: true`
+  and retain the transaction through the write.
+- Add a version guard to `update` for tables with a non-null integer
+  `version` column. This also gives SQLite a path without row locks.
+
+```ts
+// Proposed v1 update option. Carry the version seen by read through the plan.
+await stocks.update(plan.request.stockId, { available: plan.remaining }, {
+  expect: { version: plan.version },
+})
+```
+
+The helper checks and advances the version in a single statement.
+The example uses placeholders for the new balance, ID and observed version.
+
+```sql
+UPDATE stocks SET available = ?, version = version + 1
+WHERE id = ? AND version = ?
+RETURNING *
+```
+
+Preserve `returning` projections. Reject empty or invalid guards and
+attempts to set the version in the same patch. Every writer of that
+row must advance the version. An unguarded upsert can invalidate this convention.
+
+If no row matches, raise a typed write conflict. This includes a row that
+has disappeared. Stop before creating the order. Propagate the conflict
+out of the transaction so earlier writes roll back. The caller may retry
+the whole flow from a fresh read. Keep conflicts separate from business
+rejections, unexpected failures and database errors such as SQLite busy.
+Test the same contract in memory and record the guard and outcome for replay.
+
 ### 2. Compare the changed code against a baseline
 
 Version the recording format independently of the package. Record the flow
 ID, revision, input, attempt, ordered stage IDs, observed calls and arguments
-(including lock options), typed outcomes and final result. Keep only approved
-fields. Use synthetic fixtures by default. Keep sensitive values out of CI.
+(including lock options), typed outcomes and final result. Include transaction
+identity, the database dialect and observed version when needed to evaluate
+a guard. Keep only approved fields. Use synthetic fixtures by default.
+Keep sensitive values out of CI.
+
 Retain a compatibility path for callbacks and version 1 recordings. Missing
 stage metadata remains unknown, even when the old result can be replayed.
 
@@ -103,47 +156,74 @@ after an unmatched write or fall back to a live database.
 
 Show the first divergence and affected writes in a compact table and a
 versioned machine-readable report. Distinguish a known difference from an
-unobservable downstream result. Return 0 for a completed match, 1 for a
-detected regression, and 2 for incomplete required checks, including an
-empty required fixture set. Preserve known differences if 2 takes precedence.
+unobservable downstream result. Return 0 for a completed clean match, 1
+for a regression or a required trace violation, and 2 for incomplete
+required checks, including an empty required fixture set. Preserve known
+differences if 2 takes precedence.
 
 The current [replay tests](../../src/replay.test.ts) already detect removing
 a lock option from a matched read. Removing the entire read can go unnoticed.
 Strict comparison must cover both edits.
 
-### 3. Lint decisions and stale updates
+### Check the operations observed during strict replay
+
+Check each trace independently of baseline equality. Two matching runs
+can share the same risk. Within one attempt, pair a successful `get` or
+`getOrThrow` of an existing row with a later `update` or ID-targeted
+`upsert` by table and ID. Flag an unlocked read followed by an unguarded
+write. Report both stage IDs. No data-flow analysis through `decide` is
+required. This identifies a possible lost update. Confirm the race separately.
+
+A lock counts only if the observed read locks that row and the same
+transaction holds it through the write. A later lock cannot retroactively
+protect an earlier read. A version guard counts only when the expected
+version matches the version read. A different ID is a negative control.
+Report missing row identity, ambiguous upsert targets or insufficient
+transaction evidence as unresolved. A required check with insufficient
+evidence is incomplete. If a changed read stops replay, report that
+difference and leave unseen writes unobserved. Never invent a write to
+complete the check.
+
+### 3. Share static analysis between lint and inspect
 
 Use the same ESLint rules in editors and CI. Flag hidden time, randomness,
 I/O and input mutation in decisions. Resolve aliases and shadowing. Report
 unsupported references as unresolved. Lint does not prove purity.
 
-For a PostgreSQL flow, warn when a value derived from a read is written
-back to the same row by an unconditional replacement without evidence of a
-protecting lock in the same transaction. Show both source locations. Reading
-and writing the same table alone is insufficient. Test guarded writes with
-checked affected-row counts, atomic updates and unrelated rows as controls.
-If row identity, predicates or transaction scope cannot be determined,
-report that limitation. Never insert a lock automatically.
+After the trace check, add a conservative warning for an unlocked read
+followed by an unconditional update or upsert on the same table. Show
+both locations. Exclude provably different IDs and recognized guards.
+When IDs are dynamic, label the finding as a candidate for trace review.
+Do not infer value provenance across three functions or insert locks
+automatically. Arbitrary SQL, atomic arithmetic and non-ID upserts are
+outside this rule's supported subset.
+
+Build `kycast inspect placeOrder` on the same TypeScript parser and type
+information. Resolve declared IDs, stages, tables and source locations
+without importing application modules or executing a factory with a dummy
+database. Report dynamic references as unresolved.
 
 ## Stable release evidence
 
 Use the [order fixture and assumptions](../../experiments/order-locking/README.md)
-as the shared example. The following are acceptance tests for the proposed
-features, separate from the existing experiment.
+as the shared example. The PostgreSQL regression runs in CI today. The
+remaining checks below describe the proposed v1 features.
 
 | Deliberate change | Required evidence |
 | --- | --- |
-| Rename the handler and reorder declarations | Explicit IDs still match the baseline. Duplicate IDs fail inspection. |
+| Rename the handler and reorder declarations | Runtime IDs still match the baseline. Reject duplicate IDs at registration or definition. |
 | Replace a business rejection with a thrown `TypeError` | Replay reports a failure, even if the message matches the original reason code. |
-| Reject equality at the reserve boundary | Strict replay identifies the changed decision and the two skipped writes. Adjacent quantities and a missing row retain their outcomes. |
+| Reject equality at the reserve boundary | Strict replay identifies `placeOrder / plan`, the rejection code, approved detail and two skipped writes. Adjacent quantities and a missing row retain their outcomes. |
 | Read the clock inside a decision | Lint identifies the call. Passing a timestamp as input removes the diagnostic. |
-| Remove the lock before the stale replacement | Lint flags the risky path, replay reports the read change and a separate PostgreSQL test demonstrates the race. No model checker is required. |
+| Remove the lock | Baseline replay reports the changed read. The trace check flags a complete unlocked recording even on self-replay. Lint points to the candidate pair. |
+| Race two guarded updates with the same version | One updates the row and advances its version. Retrying the same stale version after commit raises a conflict and creates no order. |
+| Run the [PostgreSQL regression](../../src/locking.test.ts) with `KYCAST_PG_URL` | Check both the balance and the total committed quantity using an independent connection. No Java or Quint is required. |
 
 | Environment | Scope of concurrency evidence |
 | --- | --- |
 | PostgreSQL READ COMMITTED | Independent connections check blocking, re-reading after commit and rejection. |
-| SQLite | The locking helper is unsupported. Test the chosen conflict strategy separately. |
-| TailorDB | The [dialect test](../../src/tailordb.test.ts) checks SQL generation. Hosted lock semantics remain unverified. |
+| SQLite | No `FOR UPDATE`. Test the proposed version guard and distinguish busy errors from a zero-row conflict. |
+| TailorDB | [Supports `FOR UPDATE`](https://docs.tailor.tech/guides/function/accessing-tailordb.html#lock-rows). The [official dialect test](../../src/tailordb.test.ts) executes a transactional locking read with a PGlite-backed client. Blocking across hosted sessions has not been tested here. |
 | PGlite and memory | Use for functional checks. They do not establish PostgreSQL multi-session behavior. |
 
 ## Alternatives and consequences
