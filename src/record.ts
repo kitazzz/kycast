@@ -192,36 +192,33 @@ export function describeArgs(args: readonly unknown[]): unknown[] {
   return encoded;
 }
 
-/**
- * 引数の中の関数（condition など）を、一度だけ評価して同じ式（または同じ例外）を返す関数に置き換える。
- * 記録用の文字列化と実際のクエリが別々に評価すると、呼ぶたびに値が変わる関数では
- * 記録を有効にしただけで読む行が変わってしまう。関数を含まない値は複製せずそのまま返す。
- */
-function evaluateOnce(value: unknown): unknown {
-  if (typeof value === "function") {
-    let settled: { result: unknown } | { error: unknown } | undefined;
-    return (...args: unknown[]) => {
-      if (!settled) {
-        try {
-          settled = { result: value(...args) };
-        } catch (error) {
-          settled = { error };
-        }
+/** 記録用の SQL と実際のクエリで、一度評価した条件式（または例外）を共有する。 */
+function evaluateOnce(condition: unknown): unknown {
+  if (typeof condition !== "function") return condition;
+  let settled: { result: unknown } | { error: unknown } | undefined;
+  return (...args: unknown[]) => {
+    if (!settled) {
+      try {
+        settled = { result: condition(...args) };
+      } catch (error) {
+        settled = { error };
       }
-      if ("error" in settled) throw settled.error;
-      return settled.result;
-    };
-  }
-  if (Array.isArray(value)) {
-    const items = value.map(evaluateOnce);
-    return items.some((item, i) => item !== value[i]) ? items : value;
-  }
-  if (typeof value !== "object" || value === null) return value;
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return value;
-  const entries = Object.entries(value);
-  const replaced = entries.map(([key, item]) => [key, evaluateOnce(item)] as const);
-  return replaced.some(([, item], i) => item !== entries[i][1]) ? Object.fromEntries(replaced) : value;
+    }
+    if ("error" in settled) throw settled.error;
+    return settled.result;
+  };
+}
+
+/** find 系のオプションだけを取り出す。クラスの getter や列挙できない forUpdate も落とさない。 */
+export function prepareArgs(table: string | undefined, method: string, args: unknown[]): unknown[] {
+  const options = args[0];
+  if (table === undefined || (method !== "find" && method !== "findOne")) return args;
+  if (typeof options !== "object" || options === null) return args;
+
+  const input = options as Record<string, unknown>;
+  const { condition, forUpdate, orderBy, select } = input;
+  const read = { condition: evaluateOnce(condition), forUpdate, orderBy, select };
+  return [method === "find" ? { ...read, limit: input.limit } : read];
 }
 
 let cold: Kysely<any> | undefined;
@@ -351,7 +348,7 @@ export function trackCalls<Env extends object>(
   const tracked = Object.entries(env).map(([method, fn]) => [
     method,
     async (...input: unknown[]) => {
-      const args = input.map(evaluateOnce);
+      const args = prepareArgs(table, method, input);
       const entry: KycastRecordedTableCall = {
         ...(table === undefined ? {} : { table }),
         method,
@@ -477,27 +474,41 @@ function isScope(scope: unknown): scope is KycastRecordingScope {
 /** error は省略できるが、あるなら name と message を持つ */
 function hasValidError(value: Record<string, unknown>): boolean {
   const { error } = value;
-  return error === undefined || (isObject(error) && typeof error.name === "string" && typeof error.message === "string");
+  if (error === undefined) return true;
+  // 古い記録には詳細情報がない。含まれている場合はエラーの復元に使う前に検査する。
+  return (
+    isObject(error) &&
+    typeof error.name === "string" &&
+    typeof error.message === "string" &&
+    optional(error.code, "string") &&
+    optional(error.table, "string") &&
+    optional(error.id, "string") &&
+    (error.columns === undefined || isStrings(error.columns)) &&
+    (error.constraint === undefined || error.constraint === "unique" || error.constraint === "required")
+  );
 }
 
-function isCall(call: unknown): call is KycastRecordedCall {
+function isCall(call: unknown, scope: KycastRecordingScope): call is KycastRecordedCall {
   if (!isObject(call) || !hasValidError(call)) return false;
-  if ("sql" in call) {
+  if (scope.kind === "query") {
     return typeof call.sql === "string" && Array.isArray(call.parameters) && typeof call.write === "boolean";
   }
-  return typeof call.method === "string" && Array.isArray(call.args) && optional(call.table, "string");
+  if ("sql" in call || typeof call.method !== "string" || !Array.isArray(call.args)) return false;
+  return scope.kind === "table"
+    ? typeof call.table === "string" && scope.tables.includes(call.table)
+    : call.table === undefined && call.method === "find";
 }
 
 /** 再生に使う項目がすべて揃っているか。ログの途中で切れた行や手で編集した行を、再生の前に見つける */
 export function isRecording(value: unknown): value is KycastRecording {
+  if (!isObject(value) || !isScope(value.scope)) return false;
+  const { scope } = value;
   return (
-    isObject(value) &&
     value.kycast === "recording" &&
     value.version === 1 &&
     optional(value.seq, "number") &&
-    isScope(value.scope) &&
     Array.isArray(value.calls) &&
-    value.calls.every(isCall) &&
+    value.calls.every((call) => isCall(call, scope)) &&
     isObject(value.outcome) &&
     hasValidError(value.outcome)
   );
