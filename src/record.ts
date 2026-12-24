@@ -6,8 +6,8 @@ import {
   PostgresQueryCompiler,
   expressionBuilder,
   sql,
-  type KyselyPlugin,
-  type QueryId,
+  type CompiledQuery,
+  type QueryExecutor,
 } from "kysely";
 import { RecordNotFoundError } from "./errors.js";
 import type { Outcome } from "./runner.js";
@@ -349,54 +349,73 @@ export function trackCalls<Env extends object>(
 }
 
 /**
- * cast.query() が発行したクエリと、その結果を calls に残す Kysely プラグイン。
- * プラグインは失敗したクエリのエラーを受け取れないので、結果が届かなかったクエリは
- * finish() でエラーとして確定させる。
+ * cast.query() が実行したクエリと、その結果（またはエラー）を calls に残す QueryExecutor を作る。
+ * プラグインの transformQuery は compile() だけでも、サブクエリの組み立てでも呼ばれるので、
+ * 実際に実行されたクエリだけが通る executeQuery / stream を包む。
  */
-export function recordQueries(calls: KycastRecordedCall[]) {
-  const entries = new WeakMap<QueryId, KycastRecordedQuery>();
+export function recordQueries(calls: KycastRecordedCall[], executor: QueryExecutor) {
   const unfinished = new Set<KycastRecordedQuery>();
-  const plugin: KyselyPlugin = {
-    transformQuery({ node, queryId }) {
-      const entry = attempt<KycastRecordedQuery | null>(() => {
-        const compiled = coldDb().getExecutor().compileQuery(node, queryId);
-        return {
-          sql: compiled.sql,
-          parameters: encode(compiled.parameters) as unknown[],
-          write: node.kind !== "SelectQueryNode",
-        };
-      }, () => null);
-      if (entry) {
-        calls.push(entry);
-        entries.set(queryId, entry);
-        unfinished.add(entry);
-      }
-      return node;
-    },
-    async transformResult({ queryId, result }) {
-      const entry = entries.get(queryId);
-      if (entry) {
-        entry.result = attempt(() => encode(result), unserializable);
-        unfinished.delete(entry);
-      }
-      return result;
-    },
+
+  const start = ({ query, queryId }: CompiledQuery): KycastRecordedQuery | undefined => {
+    const entry = attempt<KycastRecordedQuery | undefined>(() => {
+      const compiled = coldDb().getExecutor().compileQuery(query, queryId);
+      return {
+        sql: compiled.sql,
+        parameters: encode(compiled.parameters) as unknown[],
+        write: query.kind !== "SelectQueryNode",
+      };
+    }, () => undefined);
+    // 並行に実行されても実行した順に残るよう、結果を待つ前に追加する
+    if (entry) calls.push(entry);
+    return entry;
   };
+
+  const wrap = (target: QueryExecutor): QueryExecutor =>
+    new Proxy(target, {
+      get(_, key) {
+        if (key === "executeQuery") {
+          return async (...args: Parameters<QueryExecutor["executeQuery"]>) => {
+            const entry = start(args[0]);
+            if (entry) unfinished.add(entry);
+            // finish() が確定させた後に届いた結果は、送信済みの記録に書き足さない
+            const complete = (outcome: () => Partial<KycastRecordedQuery>) => {
+              if (entry && unfinished.delete(entry)) Object.assign(entry, outcome());
+            };
+            try {
+              const result = await target.executeQuery(...args);
+              complete(() => ({ result: attempt(() => encode(result), unserializable) }));
+              return result;
+            } catch (error) {
+              complete(() => ({ error: describeError(error) }));
+              throw error;
+            }
+          };
+        }
+        if (key === "stream") {
+          return (...args: Parameters<QueryExecutor["stream"]>) => {
+            const entry = start(args[0]);
+            if (entry) entry.error = { name: "Error", message: "The rows of stream() are not recorded." };
+            return target.stream(...args);
+          };
+        }
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== "function") return value;
+        // クエリビルダーの withPlugin() などが返す executor でも記録を続ける
+        if (typeof key === "string" && /^with/.test(key)) {
+          return (...args: unknown[]) => wrap(value.apply(target, args));
+        }
+        return value.bind(target);
+      },
+    });
+
   return {
-    plugin,
-    /** コールバックがエラーで終わったなら、最後に失敗したクエリがその原因とみなす */
-    finish(outcome: Outcome): void {
-      const failed = [...unfinished];
-      const cause = "error" in outcome ? failed.pop() : undefined;
-      if (cause) cause.error = describeError((outcome as { error: unknown }).error);
-      for (const entry of failed) {
-        entry.error = {
-          name: "Error",
-          message:
-            "This query did not complete in the recorded run. cast.query() recordings keep " +
-            "the error only when it ends the callback.",
-        };
+    executor: wrap(executor),
+    /** コールバックが await せずに終わったクエリを確定させる */
+    finish(): void {
+      for (const entry of unfinished) {
+        entry.error = { name: "Error", message: "This query had not completed when the callback ended." };
       }
+      unfinished.clear();
     },
   };
 }

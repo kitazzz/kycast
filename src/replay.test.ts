@@ -409,6 +409,77 @@ describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
       await replay<TestDB>(recordings[0], duplicate);
     });
 
+    it("compile() しただけのクエリは記録せず、再生もできる", async () => {
+      const plan = (cast: Cast) =>
+        cast.query(async ({ updateTable }) => {
+          updateTable("tags").set({ name: "changed" }).where("id", "=", "1").compile();
+          return "planned";
+        });
+      const { recordings } = await capture(ctx.db, plan);
+      expect(ctx.sqls).toEqual([]);
+      expect(recordings[0].calls).toEqual([]);
+
+      await replay<TestDB>(recordings[0], plan);
+    });
+
+    it("compile() してから実行したクエリは1回、2度実行したクエリは2回記録する", async () => {
+      const rename = (times: number) => (cast: Cast) =>
+        cast.query(async ({ updateTable }) => {
+          const query = updateTable("tags").set({ name: "changed" }).where("id", "=", "1");
+          query.compile();
+          for (let i = 0; i < times; i++) await query.execute();
+        });
+      for (const times of [1, 2]) {
+        const { recordings } = await capture(ctx.db, rename(times));
+        expect(recordings[0].calls).toHaveLength(times);
+        expect(recordings[0].calls[0]).toMatchObject({ write: true, result: { rows: [] } });
+        await replay<TestDB>(recordings[0], rename(times));
+      }
+    });
+
+    it("捕まえた DB エラーも、名前とメッセージを付けて1回の書き込みとして記録する", async () => {
+      let original: Error | undefined;
+      const recover = (cast: Cast) =>
+        cast.query(async ({ insertInto }) => {
+          try {
+            await insertInto("tags").values({ id: "1", name: "again" }).execute();
+          } catch (error) {
+            original ??= error as Error;
+            return (error as Error).message;
+          }
+        });
+      const { recordings } = await capture(ctx.db, recover);
+      expect(recordings[0].calls).toHaveLength(1);
+      expect(recordings[0].calls[0]).toMatchObject({ write: true, error: { message: original!.message } });
+      expect(recordings[0].calls[0]).not.toHaveProperty("result");
+
+      await replay<TestDB>(recordings[0], recover);
+    });
+
+    it("サブクエリは、それを含むクエリの一部としてだけ記録する", async () => {
+      const taggedOrders = (cast: Cast) =>
+        cast.query(({ selectFrom }) =>
+          selectFrom("orders").select("id").where("id", "in", selectFrom("tags").select("id")).execute()
+        );
+      const { settled, recordings } = await capture(ctx.db, taggedOrders);
+      expect(settled).toEqual({ value: [{ id: "1" }] });
+      expect(recordings[0].calls).toHaveLength(1);
+
+      await replay<TestDB>(recordings[0], taggedOrders);
+    });
+
+    it("await せずに終わったクエリは未完了として記録し、後から書き換えない", async () => {
+      const written: KycastRecording[] = [];
+      let pending: Promise<unknown> | undefined;
+      await kycast(ctx.db, { record: { write: (r) => void written.push(r) } }).query(async ({ selectFrom }) => {
+        pending = selectFrom("orders").selectAll().execute();
+      });
+      await pending;
+      expect(written[0].calls).toHaveLength(1);
+      expect(written[0].calls[0]).toMatchObject({ error: { message: expect.stringContaining("had not completed") } });
+      expect(written[0].calls[0]).not.toHaveProperty("result");
+    });
+
     it("トランザクション内のクエリも記録できる", async () => {
       const lines: string[] = [];
       await ctx.db.transaction().execute((tx) =>
