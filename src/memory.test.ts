@@ -554,6 +554,26 @@ describe("columns whose insert and select types differ", () => {
     expect(memory.rows("visits").every((row) => row.at instanceof Date)).toBe(true);
   });
 
+  it("converts each input only once when an upsert updates an existing row", async () => {
+    let conversions = 0;
+    const memory = kycastMemory<VisitDB>(
+      { visits: [{ id: "1", at: T1, leftAt: null }] },
+      { convert: { visits: { at: (v) => new Date(Date.parse(v) + conversions++) } } }
+    );
+    const visits = memory.cast.table("visits");
+    const input = { id: "1", at: T2, leftAt: null };
+    conversions = 0;
+
+    const row = await visits(({ upsert }) => upsert(input));
+    expect(row.at).toEqual(new Date(T2));
+    expect(conversions).toBe(1);
+
+    const [updated] = await visits(({ bulkUpsert }) => bulkUpsert([input]));
+    expect(updated.at.getTime()).toBe(Date.parse(T2) + 1);
+    expect(conversions).toBe(2);
+    expect(memory.rows("visits")).toEqual([updated]);
+  });
+
   it("matches unique keys on converted values", async () => {
     const memory = kycastMemory<VisitDB>(
       { visits: [{ id: "1", at: T1, leftAt: null }] },
