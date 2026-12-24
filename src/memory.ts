@@ -325,8 +325,9 @@ class MemoryTable {
     return row;
   }
 
-  replace(draft: Rows, touch: (id: string) => void, existing: Values, data: Values): Values {
-    const row = { ...existing, ...this.stored(data) };
+  /** 変換済みの列だけを既存の行に反映する。 */
+  replace(draft: Rows, touch: (id: string) => void, existing: Values, stored: Values): Values {
+    const row = { ...existing, ...stored };
     this.check(draft, row, existing.id as string);
     if (row.id !== existing.id) {
       draft.delete(existing.id as string);
@@ -379,7 +380,7 @@ class MemoryTable {
       );
     }
     const row = existing
-      ? this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, field(values, c)])))
+      ? this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, field(candidate, c)])))
       : this.add(draft, touch, candidate);
     affected?.add(row.id as string);
     return row;
@@ -472,7 +473,7 @@ function tableEnv(table: MemoryTable, name: string, ctx: Context) {
       const row = table.write((draft, touch) => {
         const existing = draft.get(id);
         if (!existing) throw table.notFound(id);
-        return table.replace(draft, touch, existing, values);
+        return table.replace(draft, touch, existing, table.stored(values));
       });
       return project(row, options?.returning);
     },
