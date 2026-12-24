@@ -1,6 +1,6 @@
 // kycastMemory(): データベースの代わりにメモリ上の行を読み書きする Kycast<DB>。
 // Node.js の API にも kysely 以外のパッケージにも依存しないので、ブラウザや Web Worker でも動く。
-import type { Insertable } from "kysely";
+import type { Insertable, Updateable } from "kysely";
 import { compareForOrder, compileCondition, display, sameValue } from "./condition.js";
 import { KycastConstraintError, KycastInputError, RecordNotFoundError } from "./errors.js";
 import { joinHelper, joinSides, requireJoinSelect, type JoinFind, type Kind } from "./join.js";
@@ -24,6 +24,15 @@ export type KycastMemoryDefaults<DB, T extends IdTable<DB>> = {
   [C in ColumnOf<DB, T>]?: Row<DB, T>[C] | (() => Row<DB, T>[C]);
 };
 
+/** 列 C に書き込める値の型（挿入と更新で型が違えば両方） */
+type InputOf<Table, C> =
+  | (C extends keyof Insertable<Table> ? Insertable<Table>[C] : never)
+  | (C extends keyof Updateable<Table> ? Updateable<Table>[C] : never);
+
+export type KycastMemoryConversions<DB, T extends IdTable<DB>> = {
+  [C in ColumnOf<DB, T>]?: (value: NonNullable<InputOf<DB[T], C>>) => Row<DB, T>[C];
+};
+
 export interface KycastMemoryOptions<DB> {
   /** kycast(db, { dialect: "tailordb" }) と同じ入力の制約を課す */
   dialect?: "tailordb";
@@ -33,6 +42,12 @@ export interface KycastMemoryOptions<DB> {
   constraints?: { [T in IdTable<DB>]?: KycastMemoryConstraints<DB, T> };
   /** 入力で省略された列に入れる値（データベースの DEFAULT にあたる）。関数なら書き込みごとに呼ぶ */
   defaults?: { [T in IdTable<DB>]?: KycastMemoryDefaults<DB, T> };
+  /**
+   * 書き込む値を、読み取り時の型に変換する関数（ドライバーと列の型による変換にあたる）。
+   * ColumnType<Date, string, string> のように書く型と読む型が違う列に指定する。指定しなければ
+   * 書いた値がそのまま読まれるので、宣言された型と実際の値が食い違う。null は変換しない。
+   */
+  convert?: { [T in IdTable<DB>]?: KycastMemoryConversions<DB, T> };
   /** kycast(db, { record }) と同じ形式で記録する */
   record?: KycastRecordOptions;
 }
@@ -58,6 +73,7 @@ interface Context {
   generateId?: () => string;
   constraints: Record<string, { unique?: readonly (string | readonly string[])[]; required?: readonly string[] }>;
   defaults: Record<string, Record<string, unknown>>;
+  convert: Record<string, Record<string, (value: unknown) => unknown>>;
   record?: KycastRecordOptions;
 }
 
@@ -230,13 +246,24 @@ class MemoryTable {
     }
   }
 
-  /** 新しい行を作る（id の生成と既定値の適用を含む） */
+  /** 書き込む値を複製し、convert が指定された列を読み取り時の型にする */
+  stored(input: Values): Values {
+    const convert = this.ctx.convert[this.name] ?? {};
+    return Object.fromEntries(
+      Object.entries(input).map(([column, value]) => {
+        const fn = hasColumn(convert, column) ? convert[column] : undefined;
+        return [column, clone(fn && value != null ? fn(clone(value)) : value)];
+      })
+    );
+  }
+
+  /** 新しい行を作る（id の生成、既定値の適用、値の変換を含む） */
   newRow(method: string, input: Values): Values {
     // 代入や Object.assign は "__proto__" という列を落とすので、エントリーから組み立てる
     const defaults = Object.entries(this.ctx.defaults[this.name] ?? {})
       .filter(([column]) => field(input, column) === undefined)
       .map(([column, value]) => [column, clone(typeof value === "function" ? value() : value)]);
-    const row: Values = Object.fromEntries([...defaults, ...Object.entries(clone(input))]);
+    const row: Values = Object.fromEntries([...defaults, ...Object.entries(this.stored(input))]);
     if (row.id === undefined) {
       if (!this.ctx.generateId) {
         throw new KycastInputError(
@@ -298,8 +325,9 @@ class MemoryTable {
     return row;
   }
 
-  replace(draft: Rows, touch: (id: string) => void, existing: Values, data: Values): Values {
-    const row = { ...existing, ...clone(data) };
+  /** 変換済みの列だけを既存の行に反映する。 */
+  replace(draft: Rows, touch: (id: string) => void, existing: Values, stored: Values): Values {
+    const row = { ...existing, ...stored };
     this.check(draft, row, existing.id as string);
     if (row.id !== existing.id) {
       draft.delete(existing.id as string);
@@ -352,7 +380,7 @@ class MemoryTable {
       );
     }
     const row = existing
-      ? this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, field(values, c)])))
+      ? this.replace(draft, touch, existing, Object.fromEntries(updatable.map((c) => [c, field(candidate, c)])))
       : this.add(draft, touch, candidate);
     affected?.add(row.id as string);
     return row;
@@ -445,7 +473,7 @@ function tableEnv(table: MemoryTable, name: string, ctx: Context) {
       const row = table.write((draft, touch) => {
         const existing = draft.get(id);
         if (!existing) throw table.notFound(id);
-        return table.replace(draft, touch, existing, values);
+        return table.replace(draft, touch, existing, table.stored(values));
       });
       return project(row, options?.returning);
     },
@@ -567,6 +595,7 @@ export function kycastMemory<DB>(
     generateId: options.generateId,
     constraints: (options.constraints ?? {}) as Context["constraints"],
     defaults: (options.defaults ?? {}) as Context["defaults"],
+    convert: (options.convert ?? {}) as Context["convert"],
     record: options.record,
   };
   const store = new Store();

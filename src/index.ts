@@ -11,6 +11,7 @@ export { kycastMemory } from "./memory.js";
 export type {
   KycastMemory,
   KycastMemoryConstraints,
+  KycastMemoryConversions,
   KycastMemoryDefaults,
   KycastMemoryOptions,
 } from "./memory.js";

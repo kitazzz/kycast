@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added the `convert` option to `kycastMemory()` for columns whose insert and select types differ, such as `ColumnType<Date, string, string>`. Without it, reads return the written value, which does not match the declared type.
 - Fixed `bulkUpsert` with more than 500 rows in memory mode. Like the SQL helpers, it now handles duplicate conflict keys per statement of 500 rows instead of per call, and keeps earlier chunks when a later one fails outside a transaction.
 - Fixed recording evaluating a `condition` callback twice. A condition that returns a different value on each call could read a different row when `record` was enabled.
 - Fixed `replay()` hiding an exception that the handler throws after it caught a recorded error. Only the reproduced error itself counts as a match now, so a handler that wraps it in a new error rejects with that error.

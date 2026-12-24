@@ -546,6 +546,7 @@ Mistakes that a database would reject fail here too, before the code reaches one
 | `generateId: () => string` | Called when `create`, `upsert` or `seed` has no `id`. Without it, a missing id raises `KycastInputError`. TailorDB generates UUIDs, so `() => crypto.randomUUID()` matches it. |
 | `constraints: { [table]: { unique?, required? } }` | Columns to keep unique (an array of columns for a composite key) and columns that cannot be null. A violation raises `KycastConstraintError`. Without this option only `id` is unique. |
 | `defaults: { [table]: { [column]: value \| () => value } }` | Values for omitted columns, like a column `DEFAULT` |
+| `convert: { [table]: { [column]: (value) => value } }` | Turns a written value into the type that reads return, as a driver does. Needed for [columns whose insert and select types differ](#columns-with-different-insert-and-select-types). |
 | `record` | Write [recordings](#recording-and-replay) in the same format as `kycast(db, { record })`, so a decision made on test data can become a jig |
 
 ### What the memory mode emulates
@@ -560,6 +561,19 @@ Mistakes that a database would reject fail here too, before the code reaches one
 | Joins | Equality on the two references, with `null` for the missing side of outer joins. Without `select`, both full rows are returned. |
 | `cast.query()` | Raises `KycastInputError`. |
 | Transactions | Each transaction reads its own writes. Code outside it sees them only after commit. If a write outside the transaction took the same `id` or unique key in the meantime, the commit raises `KycastConstraintError` and applies nothing. If it changed or deleted a row that the transaction also wrote, the commit raises `KycastInputError` and applies nothing: a database would make that write wait for the transaction's row lock. Do not call `memory.transaction()` inside another one: it waits for the first to finish, which never happens. |
+
+### Columns with different insert and select types
+
+Memory mode has no schema at run time, so a read returns the value that was written. For a column such as `ColumnType<Date, string, string>`, TypeScript says `Date` but the row holds the string, and `row.at.getTime()` throws. Pass `convert` for those columns:
+
+```ts
+const memory = kycastMemory<DB>(
+  { visits: [{ id: "1", at: "2026-01-01T00:00:00Z" }] },
+  { convert: { visits: { at: (value) => new Date(value) } } },
+)
+```
+
+It applies to `seed` and to every write. `null` and `defaults` values are stored without conversion.
 
 Use a database when the test is about the database: lock waits and deadlocks, constraints you have not declared (foreign keys, check constraints, column types), collation, SQL functions, generated defaults and `cast.query()`. In Node, PGlite runs PostgreSQL in-process for those tests.
 
