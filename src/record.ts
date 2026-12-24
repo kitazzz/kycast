@@ -183,6 +183,35 @@ export function describeArgs(args: readonly unknown[]): unknown[] {
   return encoded;
 }
 
+/** 記録用の SQL と実際のクエリで、一度評価した条件式（または例外）を共有する。 */
+function evaluateOnce(condition: unknown): unknown {
+  if (typeof condition !== "function") return condition;
+  let settled: { result: unknown } | { error: unknown } | undefined;
+  return (...args: unknown[]) => {
+    if (!settled) {
+      try {
+        settled = { result: condition(...args) };
+      } catch (error) {
+        settled = { error };
+      }
+    }
+    if ("error" in settled) throw settled.error;
+    return settled.result;
+  };
+}
+
+/** find 系のオプションだけを取り出す。クラスの getter や列挙できない forUpdate も落とさない。 */
+export function prepareArgs(table: string | undefined, method: string, args: unknown[]): unknown[] {
+  const options = args[0];
+  if (table === undefined || (method !== "find" && method !== "findOne")) return args;
+  if (typeof options !== "object" || options === null) return args;
+
+  const input = options as Record<string, unknown>;
+  const { condition, forUpdate, orderBy, select } = input;
+  const read = { condition: evaluateOnce(condition), forUpdate, orderBy, select };
+  return [method === "find" ? { ...read, limit: input.limit } : read];
+}
+
 let cold: Kysely<any> | undefined;
 
 /**
@@ -294,7 +323,8 @@ export function trackCalls<Env extends object>(
 ): Env {
   const tracked = Object.entries(env).map(([method, fn]) => [
     method,
-    async (...args: unknown[]) => {
+    async (...input: unknown[]) => {
+      const args = prepareArgs(table, method, input);
       const entry: KycastRecordedTableCall = {
         ...(table === undefined ? {} : { table }),
         method,

@@ -1,6 +1,6 @@
 // 記録（record）と再生（replay）: 本番で記録した読み書きを使い、DB なしで同じ判断を再現する
 import { PGlite } from "@electric-sql/pglite";
-import { Kysely, NoResultError, type Selectable } from "kysely";
+import { Kysely, NoResultError, type ExpressionBuilder, type Selectable } from "kysely";
 import { PGliteDialect } from "kysely-pglite-dialect";
 import { afterAll, beforeAll, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
@@ -245,6 +245,73 @@ describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
       await replay<TestDB>(recordings[0], (cast) => list(cast, "PENDING"));
       const report = await mismatches(replay<TestDB>(recordings[0], (cast) => list(cast, "DONE")));
       expect(report).toContain("No recorded result for the read orders.find(");
+    });
+
+    it("condition は記録の有無に関わらず一度だけ評価し、記録したパラメーターで読む", async () => {
+      const read = async (cast: Cast) => {
+        const ids = ["1", "2"];
+        const condition = vi.fn((eb: ExpressionBuilder<TestDB, "orders">) => eb("id", "=", ids.shift()!));
+        const rows = await cast.table("orders")(({ find }) => find({ condition, select: ["id"] }));
+        expect(condition).toHaveBeenCalledTimes(1);
+        return rows;
+      };
+
+      expect(await read(kycast(ctx.db))).toEqual([{ id: "1" }]);
+      const { settled, recordings } = await capture(ctx.db, read);
+
+      expect(settled).toEqual({ value: [{ id: "1" }] });
+      expect(recordings[0].calls[0]).toMatchObject({
+        args: [{ condition: { $sql: '"id" = $1', parameters: ["1"] } }],
+        result: [{ id: "1" }],
+      });
+      await replay<TestDB>(recordings[0], read);
+    });
+
+    it("クラスで渡した条件も一度だけ評価し、継承した select を記録・再生する", async () => {
+      class Options {
+        private ids = ["1", "2"];
+        get select() { return ["id"] as const; }
+        condition = vi.fn((eb: ExpressionBuilder<TestDB, "orders">) => eb("id", "=", this.ids.shift()!));
+      }
+      const read = async (cast: Cast) => {
+        const options = new Options();
+        const row = await cast.table("orders")(({ findOne }) => findOne(options));
+        expect(options.condition).toHaveBeenCalledTimes(1);
+        return row;
+      };
+
+      expect(await read(kycast(ctx.db))).toEqual({ id: "1" });
+      const { settled, recordings } = await capture(ctx.db, read);
+      expect(settled).toEqual({ value: { id: "1" } });
+      expect(recordings[0].calls[0]).toMatchObject({
+        args: [{ select: ["id"], condition: { parameters: ["1"] } }],
+      });
+      await replay<TestDB>(recordings, read);
+    });
+
+    it("列挙できない forUpdate も記録し、トランザクション外なら拒否する", async () => {
+      const read = (cast: Cast) => cast.table("orders")(({ find }) => {
+        const options = { condition: (eb: ExpressionBuilder<TestDB, "orders">) => eb("id", "=", "1") };
+        return find(Object.defineProperty(options, "forUpdate", { value: true }));
+      });
+
+      await expect(read(kycast(ctx.db))).rejects.toBeInstanceOf(KycastInputError);
+      const { settled, recordings } = await capture(ctx.db, read);
+      expect(settled).toEqual({ error: expect.any(KycastInputError) });
+      expect(recordings[0].calls[0]).toMatchObject({ args: [{ forUpdate: true }] });
+      await replay<TestDB>(recordings, read);
+    });
+
+    it("condition が投げた例外は、記録しても一度の評価でそのまま伝わる", async () => {
+      const failure = new Error("no such filter");
+      const condition = vi.fn((): never => {
+        throw failure;
+      });
+
+      const { settled } = await capture(ctx.db, (cast) => cast.table("orders")(({ find }) => find({ condition })));
+
+      expect((settled as { error: unknown }).error).toBe(failure);
+      expect(condition).toHaveBeenCalledTimes(1);
     });
 
     it("結果の値が変わると報告する", async () => {
