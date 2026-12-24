@@ -1,13 +1,14 @@
 // 2つの独立した接続で、forUpdate が他の接続の書き込みを実際に待たせることを確かめる。
 // PGlite は接続を1つしか持てないので、KYCAST_PG_URL の PostgreSQL に対してだけ実行する（CI で設定）。
+import { randomUUID } from "node:crypto";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { kycast } from "./kycast.js";
 
-interface DB {
-  kycast_locking: { id: string; name: string };
-}
+// 接続先の既存テーブルや並行して実行中のテストには触れない。
+const table = `kycast_locking_${randomUUID().replace(/-/g, "")}` as const;
+type DB = Record<typeof table, { id: string; name: string }>;
 
 const url = process.env.KYCAST_PG_URL;
 
@@ -17,16 +18,23 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
   let inside: Kysely<DB>;
   let outside: Kysely<DB>;
   let observer: Kysely<DB>;
+  let created = false;
 
   beforeAll(async () => {
     [inside, outside, observer] = [connect(), connect(), connect()];
-    await sql`DROP TABLE IF EXISTS kycast_locking`.execute(observer);
-    await sql`CREATE TABLE kycast_locking (id TEXT PRIMARY KEY, name TEXT NOT NULL)`.execute(observer);
-    await observer.insertInto("kycast_locking").values({ id: "1", name: "first" }).execute();
+    await observer.schema.createTable(table)
+      .addColumn("id", "text", (column) => column.primaryKey())
+      .addColumn("name", "text", (column) => column.notNull())
+      .execute();
+    created = true;
+    await observer.insertInto(table).values({ id: "1", name: "first" }).execute();
   });
   afterAll(async () => {
-    await sql`DROP TABLE IF EXISTS kycast_locking`.execute(observer);
-    await Promise.all([inside, outside, observer].map((db) => db.destroy()));
+    try {
+      if (created) await observer.schema.dropTable(table).execute();
+    } finally {
+      await Promise.all([inside, outside, observer].map((db) => db.destroy()));
+    }
   });
 
   const pid = async (db: Kysely<DB>) =>
@@ -34,12 +42,12 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
 
   it("makes an outside update wait from the locking read until commit, so neither write is lost", async () => {
     const outsidePid = await pid(outside);
-    const rename = kycast(outside).table("kycast_locking");
+    const rename = kycast(outside).table(table);
     let outsideUpdate: Promise<{ name: string }> | undefined;
 
     const saved = await inside.transaction().execute(async (tx) => {
       const insidePid = await pid(tx);
-      const rows = kycast(tx).table("kycast_locking");
+      const rows = kycast(tx).table(table);
       const row = await rows(({ getOrThrow }) => getOrThrow("1", { forUpdate: true }));
 
       outsideUpdate = rename(({ update }) => update("1", { name: "outside" }));
@@ -59,7 +67,7 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
 
     expect(saved.name).toBe("first!");
     expect((await outsideUpdate!).name).toBe("outside");
-    const { name } = await observer.selectFrom("kycast_locking").select("name").executeTakeFirstOrThrow();
+    const { name } = await observer.selectFrom(table).select("name").executeTakeFirstOrThrow();
     expect(name).toBe("outside");
   });
 });

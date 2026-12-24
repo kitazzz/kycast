@@ -150,7 +150,7 @@ For table-oriented CRUD, repositories that mostly forward reads and copy fields 
 | Database | Table and join helpers | Table reads with `forUpdate` | Verification |
 | --- | --- | --- | --- |
 | SQLite | CRUD and all four joins. Use SQLite 3.39+ for RIGHT and FULL joins. | Unsupported | SQLite through better-sqlite3 |
-| PostgreSQL | CRUD and all four joins | Supported | PostgreSQL through PGlite in-process. A standalone server connection via pg is outside the current test suite. |
+| PostgreSQL | CRUD and all four joins | Supported | PGlite in-process for CRUD and joins. CI also checks row locks on PostgreSQL 17 using independent pg connections. |
 | TailorDB | CRUD and all four joins with an explicit projection. Upserts take one conflict column. | Supported by the SQL proxy syntax | Official TailorDB dialect with a PGlite-backed client. Hosted SQL proxy and workspace permissions are unverified. |
 | In memory (`kycastMemory`) | CRUD and all four joins. No `cast.query()`. | Accepted inside `memory.transaction()`; `KycastInputError` outside | The same contract tests as SQLite and PGlite |
 
@@ -657,7 +657,7 @@ Returns the recordings found in log text with one JSON object per line. Lines th
 ```sh
 pnpm install
 pnpm test:run        # tests on SQLite, PostgreSQL (PGlite) and the in-memory mode
-KYCAST_PG_URL=postgres://... pnpm test:run   # also tests row locks across two connections
+KYCAST_PG_URL=postgres://... pnpm test:run   # use a test database where the lock test can create and drop its own table
 pnpm typecheck       # includes type-level tests
 pnpm build           # CJS + ESM
 pnpm check:package   # pack, then install into clean ESM/CJS projects and type-check
