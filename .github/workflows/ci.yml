@@ -33,6 +33,8 @@ jobs:
       - name: Use kysely ${{ matrix.kysely }}
         run: pnpm add -D kysely@${{ matrix.kysely }}
       - run: pnpm typecheck
+      - name: Check the experimental flow types
+        run: pnpm exec tsc -p experiments/flow-api
       - run: pnpm test:run
         env:
           KYCAST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
