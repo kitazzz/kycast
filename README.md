@@ -502,7 +502,7 @@ A jig is cut for one part and checks only what is clamped into it. Replay has th
 - **Only database access through `cast` is replayed.** A handler that closes over another `db`, calls another service or reads the clock still does that for real.
 - **Values generated inside the handler differ on every run.** A write that contains a new UUID or the current time never matches its recording. Generate such values in the caller, pass them to the handler and include them in `input`.
 - **A read that production never made has no recorded rows.** If a change needs a new table or a different condition, replay reports the missing read. Record a new jig after the change ships.
-- **`cast.query()` is recorded per SQL statement.** The SQL is written in a dialect-neutral spelling used only for matching, with its parameters. Rewriting a query makes its recording unusable even when the rows would be the same. `stream()` cannot be replayed. A query error that the callback catches and recovers from is recorded without its name, message or code.
+- **`cast.query()` is recorded per SQL statement.** The SQL is written in a dialect-neutral spelling used only for matching, with its parameters. Rewriting a query makes its recording unusable even when the rows would be the same. Only executed queries are recorded: `compile()` alone leaves no entry. `stream()` cannot be replayed, and its rows are not recorded.
 
 Table API and join recordings name helper calls, not SQL. They keep working when kycast changes the SQL it generates, and a recording made on PostgreSQL or TailorDB replays in a test with no database at all.
 
