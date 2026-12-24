@@ -477,7 +477,7 @@ await replay<DB>(recording, (cast) => confirmShipment(cast, orderId))
 | --- | --- |
 | Reads: `get`, `getOrThrow`, `find`, `findOne`, a join's `find`, a `SELECT` in `cast.query()` | Returns the recorded result for the same table, method and arguments. The order of reads does not matter, and a read the code no longer makes is ignored. A read that was never recorded is a mismatch. |
 | Writes: `create`, `update`, `upsert`, `bulkUpsert`, `delete`, other statements in `cast.query()` | Must match the recorded writes in order and in content. Each returns its recorded result. A missing, extra or different write is a mismatch. |
-| Return value or error | Must equal the recorded outcome. A recording that ended in an error replays successfully when the callback fails with the same error name and message. |
+| Return value or error | Must equal the recorded outcome. A recording that ended in an error replays successfully when the callback fails with the same error name and message. If the handler catches that error and throws a different one outside the callback, `replay()` rejects with the new error. |
 
 `KycastReplayError.mismatches` lists each difference, with the recorded and the replayed call side by side:
 

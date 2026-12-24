@@ -539,6 +539,48 @@ describe("replay() の入力と型", () => {
     ).rejects.toThrow(TypeError);
   });
 
+  describe("記録どおりのエラーの後の例外", () => {
+    const missing: KycastRecording = {
+      kycast: "recording",
+      version: 1,
+      scope: { kind: "table", tables: ["tags"] },
+      calls: [
+        {
+          table: "tags",
+          method: "getOrThrow",
+          args: ["missing"],
+          error: { name: "RecordNotFoundError", message: 'Record not found in table "tags" with id: missing', table: "tags", id: "missing" },
+        },
+      ],
+      outcome: {
+        error: { name: "RecordNotFoundError", message: 'Record not found in table "tags" with id: missing', table: "tags", id: "missing" },
+      },
+      durationMs: 0,
+    };
+    const read = (cast: Cast) => cast.table("tags")(({ getOrThrow }) => getOrThrow("missing"));
+
+    it("捕まえずに伝えた場合と、捕まえて同じエラーを投げ直した場合は成功する", async () => {
+      await replay<TestDB>(missing, read);
+      await replay<TestDB>(missing, async (cast) => {
+        try {
+          await read(cast);
+        } catch (error) {
+          throw error;
+        }
+      });
+    });
+
+    it("捕まえた後に投げた別の例外は隠さない", async () => {
+      const unrelated = new TypeError("unrelated");
+      const failure = await replay<TestDB>(missing, async (cast) => {
+        await read(cast).catch(() => undefined);
+        throw unrelated;
+      }).catch((error: unknown) => error);
+
+      expect(failure).toBe(unrelated);
+    });
+  });
+
   it("同じ読み取りを記録より多く繰り返すと、最後の記録を返し続ける", async () => {
     const recording: KycastRecording = {
       kycast: "recording",

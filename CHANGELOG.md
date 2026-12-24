@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fixed recording evaluating a `condition` callback twice. A condition that returns a different value on each call could read a different row when `record` was enabled.
+- Fixed `replay()` hiding an exception that the handler throws after it caught a recorded error. Only the reproduced error itself counts as a match now, so a handler that wraps it in a new error rejects with that error.
 
 - Added the in-memory mode. `kycastMemory(initial, options)` returns a `Kycast<DB>` backed by rows in memory, plus `transaction()`, `rows()`, `seed()` and `snapshot()`. Handlers run unchanged in unit tests and in browsers or Web Workers: it uses no driver and no Node.js API. It evaluates the common condition operators with SQL null semantics, emulates transactions, the `forUpdate` guard, the TailorDB input rules and declared `unique` / `required` constraints (`KycastConstraintError`), and writes the same recordings as a database run. `cast.query()` and conditions it cannot evaluate raise `KycastInputError`. A shared contract test suite runs the same scenarios on SQLite, PGlite and the memory mode.
 

@@ -86,8 +86,8 @@ function materialize(call: KycastRecordedCall): unknown {
 /** replay() 1回ぶんの状態。記録を順に消費し、食い違いを集める */
 class Replay {
   readonly mismatches: string[] = [];
-  /** 記録どおりのエラーでコールバックが終わったら true */
-  reproducedError = false;
+  /** 記録どおりにコールバックを終わらせたエラー。run から出てきた例外がこれと同一かを判定する */
+  readonly reproducedErrors = new Set<unknown>();
   #next = 0;
 
   constructor(private readonly recordings: readonly KycastRecording[]) {}
@@ -165,7 +165,7 @@ class Replay {
             `Error differs from the recording.\n   recorded: ${recorded.error.name}: ${recorded.error.message}\n   replayed: ${actual.name}: ${actual.message}`
           );
         } else {
-          this.reproducedError = true;
+          this.reproducedErrors.add(outcome.error);
         }
       } else if ("error" in recorded) {
         problems.push(
@@ -284,7 +284,7 @@ function createCast<DB>(state: Replay): Kycast<DB> {
  * `run` には記録から値を返す `cast` が渡される。読み取りは記録された行を返し、書き込みと
  * コールバックの結果は記録と比較される。振る舞いが記録と同じなら解決し、違えば
  * `KycastReplayError` で拒否する。記録がエラーで終わっていた場合は、同じエラーで
- * 終われば一致とみなす。
+ * 終われば一致とみなす。コールバックの外で投げた別の例外は、そのまま呼び出し側に伝わる。
  *
  * @example
  * ```ts
@@ -309,6 +309,6 @@ export async function replay<DB>(
     failure = { error };
   }
   state.finish();
-  // 記録どおりのエラーで終わった再生は成功。それ以外の例外は run のものとして伝える
-  if (failure && !state.reproducedError) throw failure.error;
+  // 記録どおりのエラーがそのまま run から出てきた再生は成功。run が捕まえた後に投げた別の例外は伝える
+  if (failure && !state.reproducedErrors.has(failure.error)) throw failure.error;
 }
