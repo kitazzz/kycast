@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { sql } from "kysely";
+import { sql, type ColumnType } from "kysely";
 import { afterAll, beforeAll, describe, expect, expectTypeOf, it } from "vitest";
 import { KycastConstraintError, KycastInputError } from "./errors.js";
 import { kycast, type Kycast } from "./kycast.js";
@@ -520,6 +520,58 @@ describe("kycastMemory() recording a stateful condition", () => {
     const recorded = kycastMemory<TestDB>({ tags }, { record: { write: (r) => void recordings.push(r) } });
     expect(await read(recorded.cast)).toEqual([tags[0]]);
     expect(recordings[0].calls[0]).toMatchObject({ args: [{ condition: { parameters: ["A"] } }] });
+  });
+});
+
+describe("columns whose insert and select types differ", () => {
+  interface VisitDB {
+    visits: { id: string; at: ColumnType<Date, string, string>; leftAt: ColumnType<Date | null, string | null, string | null> };
+  }
+  const T1 = "2026-01-01T00:00:00.000Z";
+  const T2 = "2026-01-02T00:00:00.000Z";
+  const convert = { visits: { at: (v: string) => new Date(v), leftAt: (v: string) => new Date(v) } };
+
+  it("returns the written value as is without convert, unlike the declared type", async () => {
+    const memory = kycastMemory<VisitDB>({ visits: [{ id: "1", at: T1, leftAt: null }] });
+    const row = await memory.cast.table("visits")(({ getOrThrow }) => getOrThrow("1"));
+    expectTypeOf(row.at).toEqualTypeOf<Date>();
+    expect(row.at).toBe(T1);
+  });
+
+  it("converts every kind of write with convert, and leaves null alone", async () => {
+    const memory = kycastMemory<VisitDB>({ visits: [{ id: "1", at: T1, leftAt: null }] }, { convert });
+    const visits = memory.cast.table("visits");
+    const seeded = await visits(({ getOrThrow }) => getOrThrow("1"));
+    expect(seeded.at.getTime()).toBe(Date.parse(T1));
+    expect(seeded.leftAt).toBeNull();
+
+    const at = new Date(T2);
+    expect(await visits(({ update }) => update("1", { at: T2 }))).toMatchObject({ at });
+    expect(await visits(({ create }) => create({ id: "2", at: T2, leftAt: T2 }))).toMatchObject({ at, leftAt: at });
+    expect(await visits(({ upsert }) => upsert({ id: "2", at: T1, leftAt: null }))).toMatchObject({ at: new Date(T1) });
+    const rows = [{ id: "2", at: T2, leftAt: null }, { id: "3", at: T2, leftAt: null }];
+    expect(await visits(({ bulkUpsert }) => bulkUpsert(rows))).toMatchObject([{ at }, { at }]);
+    expect(memory.rows("visits").every((row) => row.at instanceof Date)).toBe(true);
+  });
+
+  it("matches unique keys on converted values", async () => {
+    const memory = kycastMemory<VisitDB>(
+      { visits: [{ id: "1", at: T1, leftAt: null }] },
+      { convert, constraints: { visits: { unique: ["at"] } } }
+    );
+    await memory.cast.table("visits")(({ upsert }) =>
+      upsert({ id: "2", at: "2026-01-01T00:00:00Z", leftAt: T2 }, { conflictColumns: ["at"] })
+    );
+    expect(memory.rows("visits")).toHaveLength(1);
+  });
+
+  it("types the converter from the insert and select types", () => {
+    kycastMemory<VisitDB>({}, { convert: { visits: { at: (value) => {
+      expectTypeOf(value).toEqualTypeOf<string>();
+      return new Date(value);
+    } } } });
+    // @ts-expect-error a converter must return the select type
+    kycastMemory<VisitDB>({}, { convert: { visits: { at: (value) => value } } });
   });
 });
 
