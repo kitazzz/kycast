@@ -71,7 +71,7 @@ This line is an order that production refused to ship because the customer was o
 
 ```json
 {
-  "kycast": "recording", "version": 1,
+  "kycast": "recording", "version": 1, "seq": 1735000000000000,
   "name": "confirmShipment", "input": { "orderId": "o2" },
   "scope": { "kind": "table", "tables": ["orders", "customers"] },
   "calls": [
@@ -453,6 +453,7 @@ Every call of a `cast.table(...)`, join or `cast.query()` callback produces one 
 
 | Field | Content |
 | --- | --- |
+| `seq` | A number that increases in the order the callbacks were called. Recordings are written when callbacks finish, so concurrent ones can appear in a different order in the log. |
 | `name`, `input` | The values you passed to `record` |
 | `scope` | The tables or the join the callback was created for |
 | `calls` | Each helper call in order: table, method, arguments, and the returned rows or the error |
@@ -489,7 +490,7 @@ Write differs from the recording.
 
 Errors in a recording are thrown again during replay. `RecordNotFoundError` and `KycastInputError` keep their class. Other errors become an `Error` with the recorded `name`, `message` and `code`.
 
-A handler that runs several callbacks produces several recordings. Pass them as an array in the order they were written. Put a request ID in `input` to group them.
+A handler that runs several callbacks produces several recordings. Pass them as an array; `replay()` sorts them by `seq`, the order in which the callbacks were called. That also covers callbacks that ran concurrently, such as with `Promise.all`, as long as the handler calls them in the same order every time. If one callback rejects early, `replay()` waits for the other callbacks that have already started and checks their writes and outcomes too. If any recording has no `seq` because an earlier version wrote it, the array order is used. Put a request ID in `input` to group them.
 
 ```ts
 await replay<DB>([orderRecording, paymentRecording], (cast) => checkout(cast, input))

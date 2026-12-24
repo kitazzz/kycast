@@ -354,9 +354,59 @@ describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
 
       const partial = await mismatches(replay<TestDB>(recordings, (cast) => reserveOrder(cast, "1")));
       expect(partial).toContain('Recorded invocation was not replayed: table("tags")');
-      const swapped = await mismatches(replay<TestDB>([...recordings].reverse(), copyOrder));
+      // 番号があれば渡す順によらず呼び出し順に再生し、番号のない古い記録は渡した順に再生する
+      await replay<TestDB>([...recordings].reverse(), copyOrder);
+      const old = recordings.map(({ seq: _, ...rest }) => rest);
+      await replay<TestDB>(old, copyOrder);
+      const swapped = await mismatches(replay<TestDB>([...old].reverse(), copyOrder));
       expect(swapped).toContain('recorded: table("tags")\n   replayed: table("orders")');
     });
+  });
+
+  it("並行に動いたコールバックは、完了した順に関わらず呼び出し順に再生する", async () => {
+    // orders は tags の完了を待つので、呼び出しは orders → tags、完了は tags → orders になる
+    const concurrent = async (cast: Cast) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      return Promise.all([
+        cast.table("orders")(async ({ getOrThrow }) => {
+          await gate;
+          return (await getOrThrow("1")).status;
+        }),
+        cast.table("tags")(async ({ getOrThrow }) => (await getOrThrow("1")).name).finally(release),
+      ]);
+    };
+    const { settled, recordings } = await capture(ctx.db, concurrent);
+    expect(settled).toEqual({ value: ["PENDING", "rush"] });
+    expect(recordings.map((r) => r.scope)).toEqual([
+      { kind: "table", tables: ["tags"] },
+      { kind: "table", tables: ["orders"] },
+    ]);
+    expect(recordings[0].seq).toBeGreaterThan(recordings[1].seq!);
+
+    await replay<TestDB>(recordings, concurrent);
+  });
+
+  it("Promise.all が先に失敗しても、残りのコールバックの書き込みを照合する", async () => {
+    const start = (cast: Cast, name: string) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const first = cast.table("orders")(async () => { throw new Error("known"); });
+      const second = cast.table("tags")(async ({ create }) => {
+        await gate;
+        return create({ id: "late", name });
+      });
+      const both = Promise.all([first, second]);
+      // Promise.all の失敗が呼び出し側に伝わってから、後続の書き込みを進める
+      void both.catch(() => undefined).then(release);
+      return { both, second };
+    };
+
+    const { recordings } = await capture(ctx.db, (cast) => start(cast, "original").second);
+    expect(recordings).toHaveLength(2);
+    await replay<TestDB>(recordings, (cast) => start(cast, "original").both);
+    const report = await mismatches(replay<TestDB>(recordings, (cast) => start(cast, "changed").both));
+    expect(report).toContain("Write differs from the recording");
   });
 
   describe("cast.query()", () => {
@@ -829,7 +879,8 @@ describe("README: 出荷確定の記録と再生（PostgreSQL）", () => {
   });
 
   it("README の記録例と同じ形で、拒否した注文を記録する", () => {
-    const { durationMs, ...rejected } = cases()[1];
+    const { durationMs, seq, ...rejected } = cases()[1];
+    expect(seq).toBeGreaterThan(cases()[0].seq!);
     expect(durationMs).toBeGreaterThanOrEqual(0);
     expect(rejected).toEqual({
       kycast: "recording",
