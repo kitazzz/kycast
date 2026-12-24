@@ -488,7 +488,7 @@ Write differs from the recording.
    replayed: orders.update("o1", {"status":"DISPATCHED"})
 ```
 
-Errors in a recording are thrown again during replay. `RecordNotFoundError` and `KycastInputError` keep their class. Other errors become an `Error` with the recorded `name`, `message` and `code`.
+Errors in a recording are thrown again during replay. `RecordNotFoundError`, `KycastInputError` and `KycastConstraintError` keep their class and fields. Other errors become an `Error` with the recorded `name`, `message` and `code`.
 
 A handler that runs several callbacks produces several recordings. Pass them as an array; `replay()` sorts them by `seq`, the order in which the callbacks were called. That also covers callbacks that ran concurrently, such as with `Promise.all`, as long as the handler calls them in the same order every time. If any recording has no `seq` because an earlier version wrote it, the array order is used. Put a request ID in `input` to group them.
 
@@ -617,7 +617,7 @@ Same callback and optional steps as `cast.table(name)`, with `QueryEnv` (`select
 
 ### `parseRecordings(text)`
 
-Returns the recordings found in log text with one JSON object per line. Lines that are not kycast recordings are skipped.
+Returns the recordings found in log text with one JSON object per line. Lines that are not kycast recordings, or that lack a field replay needs, are skipped. `replay()` raises `KycastInputError` for such a recording.
 
 ### `kycastLogger(fn?, options?)`
 

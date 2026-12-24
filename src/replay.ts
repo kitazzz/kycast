@@ -8,7 +8,7 @@ import {
   type DatabaseConnection,
   type QueryResult,
 } from "kysely";
-import { KycastInputError, KycastReplayError, RecordNotFoundError } from "./errors.js";
+import { KycastConstraintError, KycastInputError, KycastReplayError, RecordNotFoundError } from "./errors.js";
 import type { Kycast } from "./kycast.js";
 import {
   coldDb,
@@ -69,6 +69,15 @@ function reviveError(recorded: KycastRecordedError): Error {
   if (recorded.name === "RecordNotFoundError" && recorded.table !== undefined && recorded.id !== undefined) {
     const node = coldDb().selectFrom(recorded.table).selectAll().toOperationNode();
     return new RecordNotFoundError(recorded.table, recorded.id, node);
+  }
+  // 制約の情報を持たない古い記録は、下の汎用の Error として復元する
+  if (
+    recorded.name === "KycastConstraintError" &&
+    recorded.table !== undefined &&
+    Array.isArray(recorded.columns) &&
+    (recorded.constraint === "unique" || recorded.constraint === "required")
+  ) {
+    return new KycastConstraintError(recorded.table, recorded.columns, recorded.constraint, recorded.message);
   }
   if (recorded.name === "KycastInputError") return new KycastInputError(recorded.message);
   const error = new Error(recorded.message) as Error & { code?: string };
@@ -307,7 +316,8 @@ export async function replay<DB>(
   const recordings = Array.isArray(recording) ? recording : [recording as KycastRecording];
   if (recordings.length === 0 || !recordings.every(isRecording)) {
     throw new KycastInputError(
-      'replay() expects a kycast recording: an object with kycast: "recording" and version: 1.'
+      'replay() expects a kycast recording: an object with kycast: "recording", ' +
+        "version: 1, and a complete scope, calls and outcome."
     );
   }
   const state = new Replay(inInvocationOrder(recordings));

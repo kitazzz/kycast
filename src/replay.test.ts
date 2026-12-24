@@ -620,6 +620,48 @@ describe("replay() の入力と型", () => {
     await expect(replay([], run)).rejects.toThrow(KycastInputError);
   });
 
+  describe("壊れた記録", () => {
+    const valid = {
+      kycast: "recording",
+      version: 1,
+      scope: { kind: "table", tables: ["tags"] },
+      calls: [{ table: "tags", method: "find", args: [], result: [] }],
+      outcome: { result: [] },
+      durationMs: 0,
+    };
+    const error = { name: "Error", message: "failed" };
+
+    it.each([
+      ["tables のない table", { scope: { kind: "table" } }],
+      ["tables が空", { scope: { kind: "table", tables: [] } }],
+      ["on のない join", { scope: { kind: "leftJoin" } }],
+      ["on が1つの join", { scope: { kind: "leftJoin", on: ["orders.id"] } }],
+      ["未知の kind", { scope: { kind: "other" } }],
+      ["null の呼び出し", { calls: [null] }],
+      ["args のない呼び出し", { calls: [{ table: "tags", method: "find" }] }],
+      ["parameters のないクエリ", { scope: { kind: "query" }, calls: [{ sql: "select 1", write: false }] }],
+      ["message のない呼び出しのエラー", { calls: [{ method: "find", args: [], error: { name: "Error" } }] }],
+      ["null の結果エラー", { outcome: { error: null } }],
+      ["配列の outcome", { outcome: [] }],
+      ["数値でない seq", { seq: "1" }],
+    ])("%s は parseRecordings が読み飛ばし、replay は KycastInputError にする", async (_name, broken) => {
+      const recording = { ...valid, ...broken };
+      expect(parseRecordings([recording, valid].map((r) => JSON.stringify(r)).join("\n"))).toEqual([valid]);
+      await expect(
+        replay<TestDB>(recording as unknown as KycastRecording, (cast) => cast.table("tags")(({ find }) => find()))
+      ).rejects.toThrow(KycastInputError);
+    });
+
+    it.each([
+      ["table", {}],
+      ["join", { scope: { kind: "fullJoin", on: ["orders.id", "tags.id"] }, calls: [{ method: "find", args: [], error }] }],
+      ["query", { scope: { kind: "query" }, calls: [{ sql: "select 1", parameters: [], write: false }], outcome: { error } }],
+      ["結果のない outcome", { outcome: {} }],
+    ])("正しい形の記録（%s）は受け付ける", (_name, change) => {
+      expect(parseRecordings(JSON.stringify({ ...valid, ...change }))).toHaveLength(1);
+    });
+  });
+
   it("run が記録と無関係な例外を投げたら、その例外をそのまま伝える", async () => {
     const recording: KycastRecording = {
       kycast: "recording",
