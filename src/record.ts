@@ -474,27 +474,41 @@ function isScope(scope: unknown): scope is KycastRecordingScope {
 /** error は省略できるが、あるなら name と message を持つ */
 function hasValidError(value: Record<string, unknown>): boolean {
   const { error } = value;
-  return error === undefined || (isObject(error) && typeof error.name === "string" && typeof error.message === "string");
+  if (error === undefined) return true;
+  // 古い記録には詳細情報がない。含まれている場合はエラーの復元に使う前に検査する。
+  return (
+    isObject(error) &&
+    typeof error.name === "string" &&
+    typeof error.message === "string" &&
+    optional(error.code, "string") &&
+    optional(error.table, "string") &&
+    optional(error.id, "string") &&
+    (error.columns === undefined || isStrings(error.columns)) &&
+    (error.constraint === undefined || error.constraint === "unique" || error.constraint === "required")
+  );
 }
 
-function isCall(call: unknown): call is KycastRecordedCall {
+function isCall(call: unknown, scope: KycastRecordingScope): call is KycastRecordedCall {
   if (!isObject(call) || !hasValidError(call)) return false;
-  if ("sql" in call) {
+  if (scope.kind === "query") {
     return typeof call.sql === "string" && Array.isArray(call.parameters) && typeof call.write === "boolean";
   }
-  return typeof call.method === "string" && Array.isArray(call.args) && optional(call.table, "string");
+  if ("sql" in call || typeof call.method !== "string" || !Array.isArray(call.args)) return false;
+  return scope.kind === "table"
+    ? typeof call.table === "string" && scope.tables.includes(call.table)
+    : call.table === undefined && call.method === "find";
 }
 
 /** 再生に使う項目がすべて揃っているか。ログの途中で切れた行や手で編集した行を、再生の前に見つける */
 export function isRecording(value: unknown): value is KycastRecording {
+  if (!isObject(value) || !isScope(value.scope)) return false;
+  const { scope } = value;
   return (
-    isObject(value) &&
     value.kycast === "recording" &&
     value.version === 1 &&
     optional(value.seq, "number") &&
-    isScope(value.scope) &&
     Array.isArray(value.calls) &&
-    value.calls.every(isCall) &&
+    value.calls.every((call) => isCall(call, scope)) &&
     isObject(value.outcome) &&
     hasValidError(value.outcome)
   );

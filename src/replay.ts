@@ -78,7 +78,7 @@ function reviveError(recorded: KycastRecordedError): Error {
     Array.isArray(recorded.columns) &&
     (recorded.constraint === "unique" || recorded.constraint === "required")
   ) {
-    return new KycastConstraintError(recorded.table, recorded.columns, recorded.constraint, recorded.message);
+    return new KycastConstraintError(recorded.table, [...recorded.columns], recorded.constraint, recorded.message);
   }
   if (recorded.name === "KycastInputError") return new KycastInputError(recorded.message);
   const error = new Error(recorded.message) as Error & { code?: string };
