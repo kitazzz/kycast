@@ -6,7 +6,7 @@ import { KycastConstraintError, KycastInputError, RecordNotFoundError } from "./
 import { joinHelper, joinSides, requireJoinSelect, type JoinFind, type Kind } from "./join.js";
 import type { Kycast } from "./kycast.js";
 import { coldDb, type KycastRecordOptions } from "./record.js";
-import { conflictTarget, definedColumns, sameColumns, tableHelper, updateColumns } from "./table.js";
+import { bulkUpsertChunks, conflictTarget, definedColumns, sameColumns, tableHelper, updateColumns } from "./table.js";
 import type { ColumnOf, IdTable, ReadLockOptions, Row } from "./types.js";
 
 type Values = Record<string, unknown>;
@@ -328,7 +328,7 @@ class MemoryTable {
   /**
    * INSERT ... ON CONFLICT DO UPDATE と同じ順で処理する: 既定値と id を補った挿入候補を作り、
    * 必須の列を確かめてから、候補の値で競合する行を探す。競合したら入力の列だけで更新する。
-   * affected を渡すと（bulkUpsert）、同じ呼び出しで既に書いた行を再び書き換える入力を拒否する。
+   * affected を渡すと（bulkUpsert）、同じ文（500 行ごと）で既に書いた行を再び書き換える入力を拒否する。
    */
   upsertRow(
     draft: Rows,
@@ -348,7 +348,7 @@ class MemoryTable {
     if (existing && affected?.has(existing.id as string)) {
       throw new KycastInputError(
         `${method}() on table "${this.name}": two input rows have the same conflict key ` +
-          `[${conflictColumns.join(", ")}]. Each row can be inserted or updated only once per call.`
+          `[${conflictColumns.join(", ")}]. Each row can be inserted or updated only once per statement (500 input rows).`
       );
     }
     const row = existing
@@ -468,13 +468,16 @@ function tableEnv(table: MemoryTable, name: string, ctx: Context) {
       sameColumns(name, rows);
       const updatable = updateColumns("bulkUpsert", name, Object.keys(rows[0]), conflictColumns);
       table.checkConflictTarget("bulkUpsert", conflictColumns);
-      const results = table.write((draft, touch) => {
-        // PostgreSQL と同じく、1回の呼び出しで同じ行を2度書き換える入力は拒否する
-        const affected = new Set<string>();
-        return rows.map((values) =>
-          table.upsertRow(draft, touch, "bulkUpsert", values, conflictColumns, updatable, affected)
-        );
-      });
+      // SQL は 500 行ごとに1文を発行する。PostgreSQL と同じく、1文の中で同じ行を2度書き換える入力は拒否し、
+      // 別の文なら後の行で更新する。失敗した文より前の文の書き込みは残る
+      const results = bulkUpsertChunks(rows).flatMap((chunk) =>
+        table.write((draft, touch) => {
+          const affected = new Set<string>();
+          return chunk.map((values) =>
+            table.upsertRow(draft, touch, "bulkUpsert", values, conflictColumns, updatable, affected)
+          );
+        })
+      );
       return results.map((row) => project(row, options?.returning));
     },
 

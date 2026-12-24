@@ -352,7 +352,7 @@ await orders(({ delete: del }) => del(id))         // idempotent
 | `delete` | Succeeds whether or not the row exists. |
 | `findOne` | Adds `LIMIT 1`. Without `orderBy`, which matching row you get is unspecified. |
 | `upsert`, `bulkUpsert` | Columns set to `undefined` count as unspecified and keep their existing value on conflict. Input with no column besides the conflict columns throws `KycastInputError` before any SQL is sent. |
-| `bulkUpsert` | Every row must specify the same set of columns; otherwise it throws `KycastInputError` before any SQL is sent. Rows are sent in chunks of 500. To roll back all chunks together, run it inside a transaction. |
+| `bulkUpsert` | Every row must specify the same set of columns; otherwise it throws `KycastInputError` before any SQL is sent. Rows are sent in chunks of 500, one statement each. PostgreSQL rejects two rows with the same conflict key in one statement; when they fall into different chunks, the later row updates the earlier one. Do not rely on either: remove duplicates before the call. To roll back all chunks together, run it inside a transaction. |
 
 ### Query API (escape hatch)
 
@@ -556,6 +556,7 @@ Mistakes that a database would reject fail here too, before the code reaches one
 | Comparisons | Numbers numerically (`NaN` equals itself and sorts above every number, as in PostgreSQL), `Date` by time (an ISO string compared with a `Date` is parsed), strings by UTF-16 code unit. Database collations can order strings differently. Comparing values of different types, such as a number and a string, raises `KycastInputError`. |
 | Order | `orderBy` places nulls last in ascending order and first in descending order, as PostgreSQL does. Without `orderBy`, rows come in insertion order; as with SQL, do not rely on it. `limit` must be a non-negative integer: SQLite reads a negative limit as "no limit" and PostgreSQL rejects it, so memory mode raises `KycastInputError`. |
 | Rows | Returned rows are copies: changing them, the input you passed to `create`, or an object returned by a `defaults` factory does not change stored rows. `Date` values and byte arrays, including Node's `Buffer`, keep their class. A column you omit and that has no `defaults` entry is missing from the stored row, not `null`. |
+| `bulkUpsert` | Split into the same chunks of 500 rows as on a database. Two rows with the same conflict key in one chunk raise `KycastInputError`, as PostgreSQL does (SQLite accepts them); in different chunks the later row updates the earlier one. Outside a transaction, chunks before a failing one stay stored. |
 | Joins | Equality on the two references, with `null` for the missing side of outer joins. Without `select`, both full rows are returned. |
 | `cast.query()` | Raises `KycastInputError`. |
 | Transactions | Each transaction reads its own writes. Code outside it sees them only after commit. If a write outside the transaction took the same `id` or unique key in the meantime, the commit raises `KycastConstraintError` and applies nothing. If it changed or deleted a row that the transaction also wrote, the commit raises `KycastInputError` and applies nothing: a database would make that write wait for the transaction's row lock. Do not call `memory.transaction()` inside another one: it waits for the first to finish, which never happens. |

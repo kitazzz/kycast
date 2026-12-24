@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed `bulkUpsert` with more than 500 rows in memory mode. Like the SQL helpers, it now handles duplicate conflict keys per statement of 500 rows instead of per call, and keeps earlier chunks when a later one fails outside a transaction.
 - Fixed recording evaluating a `condition` callback twice. A condition that returns a different value on each call could read a different row when `record` was enabled.
 - Fixed `replay()` hiding an exception that the handler throws after it caught a recorded error. Only the reproduced error itself counts as a match now, so a handler that wraps it in a new error rejects with that error.
 - Fixed `cast.query()` recordings containing queries that never ran. `compile()` alone and subqueries no longer add entries. A query error that the callback catches is now recorded with its name, message and code.

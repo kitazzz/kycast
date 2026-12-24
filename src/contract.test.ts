@@ -249,6 +249,53 @@ describe.each(BACKENDS)("$name: contract", (backend) => {
       ).rejects.toBeInstanceOf(KycastInputError);
     });
 
+    describe("bulkUpsert() around the 500-row statement boundary", () => {
+      const tags = () => b.cast.table("tags");
+      /** size 件の行。duplicateOf を渡すと、最後の行がその位置の行と同じ id になる */
+      const input = (size: number, duplicateOf?: number) =>
+        Array.from({ length: size }, (_, i) => ({
+          id: `n${i === size - 1 && duplicateOf !== undefined ? duplicateOf : i}`,
+          name: String(i),
+        }));
+      const stored = async () =>
+        new Map(((await b.rows("tags")) as { id: string; name: string }[]).filter((r) => r.id !== "t1").map((r) => [r.id, r.name]));
+
+      it.each([499, 500, 501])("stores and returns %i distinct rows", async (size) => {
+        const rows = input(size);
+        expect(byId(await tags()(({ bulkUpsert }) => bulkUpsert(rows)))).toEqual(byId(rows));
+        expect((await stored()).size).toBe(size);
+      });
+
+      it.each([499, 500])("treats a duplicate among %i rows as one statement", async (size) => {
+        const call = tags()(({ bulkUpsert }) => bulkUpsert(input(size, 0)));
+        if (backend.kind === "sqlite") {
+          // SQLite は1文の中で同じ行を2度更新できる
+          expect(await call).toHaveLength(size);
+          expect((await stored()).get("n0")).toBe(String(size - 1));
+          return;
+        }
+        await expect(call).rejects.toThrow(/second time|same conflict key/);
+        expect((await stored()).size).toBe(0);
+      });
+
+      it("updates the row again when the duplicate is in the next statement", async () => {
+        const results = await tags()(({ bulkUpsert }) => bulkUpsert(input(501, 0)));
+        expect(results).toHaveLength(501);
+        expect(results.filter((r) => r.id === "n0").map((r) => r.name).sort()).toEqual(["0", "500"]);
+        const rows = await stored();
+        expect(rows.size).toBe(500);
+        expect(rows.get("n0")).toBe("500");
+      });
+
+      it("keeps earlier statements when a later one fails, unless a transaction rolls them back", async () => {
+        const rows = [...input(500), { id: "last", name: null as unknown as string }];
+        await expect(b.transaction((cast) => cast.table("tags")(({ bulkUpsert }) => bulkUpsert(rows)))).rejects.toThrow();
+        expect((await stored()).size).toBe(0);
+        await expectViolation(tags()(({ bulkUpsert }) => bulkUpsert(rows)), "required");
+        expect((await stored()).size).toBe(500);
+      });
+    });
+
     it("delete() is idempotent", async () => {
       await orders()(({ delete: del }) => del("1"));
       await orders()(({ delete: del }) => del("1"));
