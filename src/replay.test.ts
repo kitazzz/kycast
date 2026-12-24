@@ -958,6 +958,20 @@ describe("README: 出荷確定の記録と再生（PostgreSQL）", () => {
     });
   });
 
+  it("顧客の読み取りごと外すと、出荷できた記録は通り、拒否した記録だけが検出する", async () => {
+    const withoutCustomer = (cast: Kycast<ShipDB>, orderId: string) =>
+      cast.table("orders", "customers")(async ({ orders }) => {
+        const order = await orders.getOrThrow(orderId, { forUpdate: true });
+        return orders.update(order.id, { status: "SHIPPED" });
+      });
+    const [shipped, rejected] = cases();
+
+    // 行われなくなった読み取りは、ロック付きでも食い違いにならない
+    await replay<ShipDB>(shipped, (cast) => withoutCustomer(cast, "o1"));
+    const report = await mismatches(replay<ShipDB>(rejected, (cast) => withoutCustomer(cast, "o2")));
+    expect(report).toContain('Unexpected write orders.update("o2", {"status":"SHIPPED"})');
+  });
+
   it("ロックの指定を外すと、記録にない読み取りとして検出する", async () => {
     const withoutLocks = (cast: Kycast<ShipDB>) =>
       cast.table("orders", "customers")(async ({ orders, customers }) => {

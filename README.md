@@ -150,7 +150,7 @@ For table-oriented CRUD, repositories that mostly forward reads and copy fields 
 | Database | Table and join helpers | Table reads with `forUpdate` | Verification |
 | --- | --- | --- | --- |
 | SQLite | CRUD and all four joins. Use SQLite 3.39+ for RIGHT and FULL joins. | Unsupported | SQLite through better-sqlite3 |
-| PostgreSQL | CRUD and all four joins | Supported | PostgreSQL through PGlite in-process. A standalone server connection via pg is outside the current test suite. |
+| PostgreSQL | CRUD and all four joins | Supported | PGlite in-process for CRUD and joins. CI also checks row locks on PostgreSQL 17 using independent pg connections. |
 | TailorDB | CRUD and all four joins with an explicit projection. Upserts take one conflict column. | Supported by the SQL proxy syntax | Official TailorDB dialect with a PGlite-backed client. Hosted SQL proxy and workspace permissions are unverified. |
 | In memory (`kycastMemory`) | CRUD and all four joins. No `cast.query()`. | Accepted inside `memory.transaction()`; `KycastInputError` outside | The same contract tests as SQLite and PGlite |
 
@@ -503,6 +503,7 @@ A jig is cut for one part and checks only what is clamped into it. Replay has th
 - **Only database access through `cast` is replayed.** A handler that closes over another `db`, calls another service or reads the clock still does that for real.
 - **Values generated inside the handler differ on every run.** A write that contains a new UUID or the current time never matches its recording. Generate such values in the caller, pass them to the handler and include them in `input`.
 - **A read that production never made has no recorded rows.** If a change needs a new table or a different condition, replay reports the missing read. Record a new jig after the change ships.
+- **A removed read is not a mismatch, even one with `forUpdate`.** If a change deletes the locking read of the customer and its credit-hold check, the recording of an accepted shipment still passes. The recording of a rejected shipment fails, because the changed code now writes. Keep recordings of both outcomes, and review locks in the code: a passing replay does not show that a row is still locked. Changing `forUpdate` on a read that remains is reported, because its arguments differ.
 - **`cast.query()` is recorded per SQL statement.** The SQL is written in a dialect-neutral spelling used only for matching, with its parameters. Rewriting a query makes its recording unusable even when the rows would be the same. Only executed queries are recorded: `compile()` alone leaves no entry. `stream()` cannot be replayed, and its rows are not recorded.
 
 Table API and join recordings name helper calls, not SQL. They keep working when kycast changes the SQL it generates, and a recording made on PostgreSQL or TailorDB replays in a test with no database at all.
@@ -560,7 +561,7 @@ Mistakes that a database would reject fail here too, before the code reaches one
 | `bulkUpsert` | Split into the same chunks of 500 rows as on a database. Two rows with the same conflict key in one chunk raise `KycastInputError`, as PostgreSQL does (SQLite accepts them); in different chunks the later row updates the earlier one. Outside a transaction, chunks before a failing one stay stored. |
 | Joins | Equality on the two references, with `null` for the missing side of outer joins. Without `select`, both full rows are returned. |
 | `cast.query()` | Raises `KycastInputError`. |
-| Transactions | Each transaction reads its own writes. Code outside it sees them only after commit. If a write outside the transaction took the same `id` or unique key in the meantime, the commit raises `KycastConstraintError` and applies nothing. If it changed or deleted a row that the transaction also wrote, the commit raises `KycastInputError` and applies nothing: a database would make that write wait for the transaction's row lock. Do not call `memory.transaction()` inside another one: it waits for the first to finish, which never happens. |
+| Transactions | Each transaction reads its own writes. Code outside it sees them only after commit. If a write outside the transaction took the same `id` or unique key in the meantime, the commit raises `KycastConstraintError` and applies nothing. If it changed or deleted a row that the transaction also wrote, the commit raises `KycastInputError` and applies nothing: a database would make that write wait for the transaction's row lock. `forUpdate` takes no lock: a write through `memory.cast` between a locking read and the transaction's first write to that table is not detected, and the transaction overwrites it. Do not call `memory.transaction()` inside another one: it waits for the first to finish, which never happens. |
 
 ### Columns with different insert and select types
 
@@ -656,6 +657,7 @@ Returns the recordings found in log text with one JSON object per line. Lines th
 ```sh
 pnpm install
 pnpm test:run        # tests on SQLite, PostgreSQL (PGlite) and the in-memory mode
+KYCAST_PG_URL=postgres://... pnpm test:run   # use a test database where the lock test can create and drop its own table
 pnpm typecheck       # includes type-level tests
 pnpm build           # CJS + ESM
 pnpm check:package   # pack, then install into clean ESM/CJS projects and type-check
