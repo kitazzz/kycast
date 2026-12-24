@@ -1,7 +1,8 @@
 # Can three operations express a real order?
 
 This working experiment for [ADR 0001](../../docs/adr/0001-v1-verification.md)
-lives outside the package. Read the [flows](./orders.ts), the
+lives outside the package. [ADR 0002](../../docs/adr/0002-flow-composition.md)
+records the proposed contract. Read the [flows](./orders.ts), the
 [decisions](./policy.ts) and the [facts each decision receives](./reads.ts).
 
 ## Compare the same checkout

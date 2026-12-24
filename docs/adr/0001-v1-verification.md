@@ -4,6 +4,9 @@
 | --- | --- | --- | --- |
 | Proposed | 2026-12-24 | [#15](https://github.com/kitazzz/kycast/issues/15) | [#17](https://github.com/kitazzz/kycast/issues/17) |
 
+[ADR 0002](./0002-flow-composition.md) proposes the factory, reusable
+policies and a caller-selected rollback boundary based on the order prototype.
+
 ## Context
 
 A reviewer of an AI-generated change needs to know which facts led to a
@@ -43,9 +46,9 @@ Use the ID pair to join lint, recordings and reports. Store the definition
 revision separately. Renaming a function or moving a file preserves identity.
 Changing an ID requires an explicit mapping to compare old evidence.
 
-Construction performs no I/O. Validate IDs when defining and registering
-flows. Recording and replay use the IDs supplied at runtime. Neither
-requires a source parser.
+Construction performs no I/O. Validate stage IDs within each flow and check
+project-wide flow IDs with `inspect`. Recording and replay use runtime IDs.
+Neither requires a source parser.
 
 Start with a read or decision. The first stage receives the request. Later
 stages receive only the previous result, so carry needed facts forward
@@ -211,7 +214,7 @@ remaining checks below describe the proposed v1 features.
 
 | Deliberate change | Required evidence |
 | --- | --- |
-| Rename the handler and reorder declarations | Runtime IDs still match the baseline. Reject duplicate IDs at registration or definition. |
+| Rename the handler and reorder declarations | Runtime IDs still match the baseline. Reject duplicate stage IDs at definition and duplicate flow IDs in `inspect`. |
 | Replace a business rejection with a thrown `TypeError` | Replay reports a failure, even if the message matches the original reason code. |
 | Reject equality at the reserve boundary | Strict replay identifies `placeOrder / plan`, the rejection code, approved detail and two skipped writes. Adjacent quantities and a missing row retain their outcomes. |
 | Read the clock inside a decision | Lint identifies the call. Passing a timestamp as input removes the diagnostic. |
