@@ -7,9 +7,9 @@
 // re-exported missing files. respectExternal: true makes only `kysely` external.
 import { dts } from "rollup-plugin-dts";
 
-export default {
-  input: "src/index.ts",
-  output: { file: "dist/index.d.ts", format: "es" },
+export default ["index", "decision"].map(entry => ({
+  input: `src/${entry}.ts`,
+  output: { file: `dist/${entry}.d.ts`, format: "es" },
   external: [/^kysely($|\/)/],
   plugins: [dts({ respectExternal: true, tsconfig: "tsconfig.json" })],
-};
+}));

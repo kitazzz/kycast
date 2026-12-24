@@ -2,7 +2,7 @@
 
 | Status | Date | Prototype | Delivery | Open questions |
 | --- | --- | --- | --- | --- |
-| Proposed | 2026-12-25 | [#19](https://github.com/kitazzz/kycast/pull/19) | [#15](https://github.com/kitazzz/kycast/issues/15) | [#17](https://github.com/kitazzz/kycast/issues/17) |
+| Accepted | 2026-12-25 | [#19](https://github.com/kitazzz/kycast/pull/19) | [#15](https://github.com/kitazzz/kycast/issues/15) | [#17](https://github.com/kitazzz/kycast/issues/17) |
 
 ## Context
 
@@ -92,7 +92,7 @@ and `RejectionOf` keeps the rejection union and its code-specific detail.
 The latter two support synchronous decisions and asynchronous flows.
 The [type checks](../../experiments/flow-api/types.ts) cover both.
 
-Only the JavaScript policy and decision helpers ship to the preview. The
+The preview can import the policy and the DB-independent `kycast/decision` entry point. The
 TypeScript project still needs the read declarations during type checking.
 Test the same exported functions [with plain values](../../experiments/flow-api/policy.test.ts).
 Isolation of imports cannot guarantee purity. Keep effect checks in lint.
@@ -133,9 +133,17 @@ explicit token handoff in ADR 0001. A normal update cannot omit the guard.
   at the binding, outside the policy. Verify these in traces. A guard
   cannot prove the business calculation used the right input.
 
-The experiment rejects incomplete projections. Production code may retrieve
-metadata internally before projecting the requested fields. Test that a
-missing observation can never silently enable an unguarded update.
+Version management is an explicit table rule. The managed read helper
+may add the ID and version to a SQL projection and strips unrequested
+metadata before returning the result. This exception applies to the
+runtime guard. Trace inspection alone never changes the SQL projection.
+
+The PostgreSQL regression uses READ COMMITTED with two unlocked reads
+at version 7. After one commits, the other update matches zero rows.
+Verify 30 committed units via a third connection. Also support an explicit
+expectation from a preview in an earlier transaction. A reread that finds
+a different version is a `StaleRead`. A failed guarded update is a
+`WriteConflict`. Both require a fresh transaction and fresh decisions.
 
 Require nonempty IDs at definition time and reject duplicate stage IDs
 within a flow. Use `inspect` to resolve project-wide flow ID collisions.

@@ -76,7 +76,7 @@ try {
     source = join(work, readdirSync(work).find((f) => f.endsWith(".tgz")));
 
     const listing = run("tar", ["-tzf", source], work).split("\n").filter(Boolean);
-    for (const f of ["dist/index.js", "dist/index.mjs", "dist/index.d.ts", "dist/index.d.mts", "LICENSE"]) {
+    for (const f of ["dist/index.js", "dist/index.mjs", "dist/index.d.ts", "dist/index.d.mts", "dist/decision.js", "dist/decision.mjs", "dist/decision.d.ts", "dist/decision.d.mts", "LICENSE"]) {
       if (!listing.includes(`package/${f}`)) throw new Error(`tarball is missing ${f}`);
     }
   }
@@ -104,8 +104,8 @@ console.log("ok");
   const kyselyNames = "DummyDriver, Kysely, SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler, type Transaction";
 
   const consumers = {
-    esm: `import { ${kyselyNames} } from "kysely";\nimport { kycast, kycastLogger } from "kycast";\n${types}`,
-    cjs: `import { ${kyselyNames} } from "kysely";\nimport { kycast, kycastLogger } from "kycast";\n${types}`,
+    esm: `import { ${kyselyNames} } from "kysely";\nimport { kycast, kycastLogger, defineKycast } from "kycast";\nimport { accept } from "kycast/decision";\nvoid defineKycast;\nvoid accept(1);\n${types}`,
+    cjs: `import { ${kyselyNames} } from "kysely";\nimport { kycast, kycastLogger, defineKycast } from "kycast";\nimport { accept } from "kycast/decision";\nvoid defineKycast;\nvoid accept(1);\n${types}`,
   };
 
   for (const [kind, code] of Object.entries(consumers)) {

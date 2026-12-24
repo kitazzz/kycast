@@ -4,14 +4,14 @@ import { randomUUID } from "node:crypto";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { kycast } from "./kycast.js";
+import { accept, defineKycast, kycast, reject, WriteConflict, type VersionRules } from "./index.js";
 
 // 接続先の既存テーブルや並行して実行中のテストには触れない。
 const table = `kycast_locking_${randomUUID().replace(/-/g, "")}` as const;
 const stocks = `kycast_stocks_${randomUUID().replace(/-/g, "")}` as const;
 const orders = `kycast_orders_${randomUUID().replace(/-/g, "")}` as const;
 type DB = Record<typeof table, { id: string; name: string }>
-  & Record<typeof stocks, { id: string; available: number; safety: number }>
+  & Record<typeof stocks, { id: string; available: number; safety: number; version: number }>
   & Record<typeof orders, { id: string; stockId: string; quantity: number }>;
 
 const url = process.env.KYCAST_PG_URL;
@@ -35,6 +35,7 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
         .addColumn("id", "text", (column) => column.primaryKey())
         .addColumn("available", "integer", (column) => column.notNull())
         .addColumn("safety", "integer", (column) => column.notNull())
+        .addColumn("version", "integer", column => column.notNull().defaultTo(1))
         .execute();
       await tx.schema.createTable(orders)
         .addColumn("id", "text", (column) => column.primaryKey())
@@ -100,7 +101,7 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
     forUpdate, secondRead, committed,
   }) => {
     const stockId = forUpdate ? "locked" : "unlocked";
-    await observer.insertInto(stocks).values({ id: stockId, available: 35, safety: 5 }).execute();
+    await observer.insertInto(stocks).values({ id: stockId, available: 35, safety: 5, version: 1 }).execute();
 
     const placeOrder = (db: Kysely<DB>, id: string, afterRead?: () => Promise<void>) =>
       db.transaction().setIsolationLevel("read committed").execute(async (tx) => {
@@ -141,4 +142,66 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
     expect(stock.available).toBe(5);
     expect(saved.reduce((sum, row) => sum + row.quantity, 0)).toBe(committed);
   }, 12_000);
+
+  it("commits one unlocked order and rejects the stale write under READ COMMITTED", async () => {
+    const stockId = "guarded";
+    await observer.insertInto(stocks).values({ id: stockId, available: 35, safety: 5, version: 7 }).execute();
+    const rules: VersionRules<DB> = {};
+    rules[stocks] = { version: "version" };
+    const cast = defineKycast<DB>().tables(rules);
+    const observed: number[] = [];
+    const placeOrder = cast.flow("guardedOrder").table(stocks, orders)
+      .read("load", async (tables, input: { id: string; afterRead?: () => Promise<void> }) => {
+        const stock = await tables[stocks].findOne({
+          select: ["available", "safety"],
+          condition: eb => eb("id", "=", stockId),
+        });
+        if (!stock) throw new Error("Missing fixture");
+        expect(Object.keys(stock).sort()).toEqual(["available", "safety"]);
+        const { available, safety } = stock;
+        observed.push(available);
+        await input.afterRead?.();
+        return { id: input.id, available, safety };
+      })
+      .decide("plan", ({ id, available, safety }) => {
+        const remaining = available - 30;
+        return remaining < safety ? reject("InsufficientStock") : accept({ id, remaining });
+      })
+      .write("save", async (tables, { id, remaining }) => {
+        await tables[stocks].update(stockId, { available: remaining });
+        return tables[orders].create({ id, stockId, quantity: 30 });
+      });
+
+    const run = (db: Kysely<DB>, id: string, afterRead?: () => Promise<void>) =>
+      db.transaction().setIsolationLevel("read committed").execute(async tx => {
+        await sql`set local lock_timeout = '5s'`.execute(tx);
+        return placeOrder(cast(tx), { id, afterRead });
+      });
+
+    await expect(run(inside, "guarded-a", async () => {
+      expect(await run(outside, "guarded-b")).toMatchObject({ kind: "accepted" });
+    })).rejects.toBeInstanceOf(WriteConflict);
+    expect(observed).toEqual([35, 35]);
+    expect(await observer.selectFrom(stocks).select(["available", "version"])
+      .where("id", "=", stockId).executeTakeFirstOrThrow()).toEqual({ available: 5, version: 8 });
+    expect(await observer.selectFrom(orders).select(["id", "quantity"])
+      .where("stockId", "=", stockId).execute()).toEqual([{ id: "guarded-b", quantity: 30 }]);
+  }, 12_000);
+
+  it("rejects an explicit version carried from a preview before the next transaction", async () => {
+    const id = "preview";
+    await observer.insertInto(stocks).values({ id, available: 35, safety: 5, version: 1 }).execute();
+    const preview = await inside.selectFrom(stocks).select("version").where("id", "=", id).executeTakeFirstOrThrow();
+    await outside.updateTable(stocks).set({ available: 34, version: 2 }).where("id", "=", id).execute();
+    const rules: VersionRules<DB> = {};
+    rules[stocks] = { version: "version" };
+    const cast = defineKycast<DB>().tables(rules);
+    const save = cast.flow("savePreview").table(stocks)
+      .decide("plan", (version: number) => accept(version))
+      .write("save", (tables, version) =>
+        tables[stocks].update(id, { available: 5 }, { expect: { version } }));
+    await expect(cast.atomic(inside, tx => save(tx, preview.version))).rejects.toBeInstanceOf(WriteConflict);
+    expect(await observer.selectFrom(stocks).select(["available", "version"]).where("id", "=", id)
+      .executeTakeFirstOrThrow()).toEqual({ available: 34, version: 2 });
+  });
 });
