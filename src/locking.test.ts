@@ -8,7 +8,11 @@ import { kycast } from "./kycast.js";
 
 // 接続先の既存テーブルや並行して実行中のテストには触れない。
 const table = `kycast_locking_${randomUUID().replace(/-/g, "")}` as const;
-type DB = Record<typeof table, { id: string; name: string }>;
+const stocks = `kycast_stocks_${randomUUID().replace(/-/g, "")}` as const;
+const orders = `kycast_orders_${randomUUID().replace(/-/g, "")}` as const;
+type DB = Record<typeof table, { id: string; name: string }>
+  & Record<typeof stocks, { id: string; available: number; safety: number }>
+  & Record<typeof orders, { id: string; stockId: string; quantity: number }>;
 
 const url = process.env.KYCAST_PG_URL;
 
@@ -22,16 +26,30 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
 
   beforeAll(async () => {
     [inside, outside, observer] = [connect(), connect(), connect()];
-    await observer.schema.createTable(table)
-      .addColumn("id", "text", (column) => column.primaryKey())
-      .addColumn("name", "text", (column) => column.notNull())
-      .execute();
+    await observer.transaction().execute(async (tx) => {
+      await tx.schema.createTable(table)
+        .addColumn("id", "text", (column) => column.primaryKey())
+        .addColumn("name", "text", (column) => column.notNull())
+        .execute();
+      await tx.schema.createTable(stocks)
+        .addColumn("id", "text", (column) => column.primaryKey())
+        .addColumn("available", "integer", (column) => column.notNull())
+        .addColumn("safety", "integer", (column) => column.notNull())
+        .execute();
+      await tx.schema.createTable(orders)
+        .addColumn("id", "text", (column) => column.primaryKey())
+        .addColumn("stockId", "text", (column) => column.notNull())
+        .addColumn("quantity", "integer", (column) => column.notNull())
+        .execute();
+    });
     created = true;
     await observer.insertInto(table).values({ id: "1", name: "first" }).execute();
   });
   afterAll(async () => {
     try {
-      if (created) await observer.schema.dropTable(table).execute();
+      if (created) {
+        for (const name of [orders, stocks, table]) await observer.schema.dropTable(name).execute();
+      }
     } finally {
       await Promise.all([inside, outside, observer].map((db) => db.destroy()));
     }
@@ -39,6 +57,18 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
 
   const pid = async (db: Kysely<DB>) =>
     (await sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`.execute(db)).rows[0].pid;
+
+  const expectBlocked = async (outsidePid: number, insidePid: number) => {
+    // 時間ではなく、外の接続がこのトランザクションを待っていることをサーバーに確かめてから進む
+    await expect
+      .poll(
+        async () =>
+          (await sql<{ pids: number[] }>`SELECT pg_blocking_pids(${outsidePid}::int) AS pids`.execute(observer))
+            .rows[0].pids,
+        { timeout: 5_000 }
+      )
+      .toEqual([insidePid]);
+  };
 
   it("makes an outside update wait from the locking read until commit, so neither write is lost", async () => {
     const outsidePid = await pid(outside);
@@ -52,15 +82,7 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
 
       outsideUpdate = rename(({ update }) => update("1", { name: "outside" }));
       outsideUpdate.catch(() => undefined);
-      // 時間ではなく、外の接続がこのトランザクションを待っていることをサーバーに確かめてから進む
-      await expect
-        .poll(
-          async () =>
-            (await sql<{ pids: number[] }>`SELECT pg_blocking_pids(${outsidePid}::int) AS pids`.execute(observer))
-              .rows[0].pids,
-          { timeout: 5_000 }
-        )
-        .toEqual([insidePid]);
+      await expectBlocked(outsidePid, insidePid);
 
       return rows(({ update }) => update("1", { name: `${row.name}!` }));
     });
@@ -70,4 +92,53 @@ describe.skipIf(!url)("forUpdate across two PostgreSQL connections", () => {
     const { name } = await observer.selectFrom(table).select("name").executeTakeFirstOrThrow();
     expect(name).toBe("outside");
   });
+
+  it.each([
+    { forUpdate: true, secondRead: 5, committed: 30 },
+    { forUpdate: false, secondRead: 35, committed: 60 },
+  ])("READ COMMITTED with forUpdate=$forUpdate commits $committed units", async ({
+    forUpdate, secondRead, committed,
+  }) => {
+    const stockId = forUpdate ? "locked" : "unlocked";
+    await observer.insertInto(stocks).values({ id: stockId, available: 35, safety: 5 }).execute();
+
+    const placeOrder = (db: Kysely<DB>, id: string, afterRead?: () => Promise<void>) =>
+      db.transaction().setIsolationLevel("read committed").execute(async (tx) => {
+        await sql`set local lock_timeout = '5s'`.execute(tx);
+        return kycast(tx).table(stocks, orders)(async (tables) => {
+          const inventory = tables[stocks];
+          const row = forUpdate
+            ? await inventory.getOrThrow(stockId, { forUpdate: true })
+            : await inventory.getOrThrow(stockId);
+          await afterRead?.();
+          const remaining = row.available - 30;
+          if (remaining < row.safety) return { seen: row.available, accepted: false };
+          await inventory.update(stockId, { available: remaining });
+          await tables[orders].create({ id, stockId, quantity: 30 });
+          return { seen: row.available, accepted: true };
+        });
+      });
+
+    const [insidePid, outsidePid] = await Promise.all([pid(inside), pid(outside)]);
+    let second: ReturnType<typeof placeOrder> | undefined;
+    try {
+      const first = await placeOrder(inside, stockId + "-a", async () => {
+        second = placeOrder(outside, stockId + "-b");
+        second.catch(() => undefined); // Await the result after the first transaction releases its lock.
+        if (forUpdate) await expectBlocked(outsidePid, insidePid);
+        else await second; // Commit B before A writes its stale balance.
+      });
+      expect(first).toEqual({ seen: 35, accepted: true });
+      expect(await second).toEqual({ seen: secondRead, accepted: !forUpdate });
+    } finally {
+      await second?.catch(() => undefined);
+    }
+
+    // The balance alone is identical. Check committed orders from a third connection.
+    const stock = await observer.selectFrom(stocks)
+      .select("available").where("id", "=", stockId).executeTakeFirstOrThrow();
+    const saved = await observer.selectFrom(orders).select("quantity").where("stockId", "=", stockId).execute();
+    expect(stock.available).toBe(5);
+    expect(saved.reduce((sum, row) => sum + row.quantity, 0)).toBe(committed);
+  }, 12_000);
 });
