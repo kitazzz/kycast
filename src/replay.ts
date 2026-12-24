@@ -14,6 +14,7 @@ import {
   coldDb,
   decode,
   describeArgs,
+  prepareArgs,
   describeError,
   encode,
   isRecording,
@@ -107,6 +108,7 @@ class Replay {
   /** 記録どおりにコールバックを終わらせたエラー。run から出てきた例外がこれと同一かを判定する */
   readonly reproducedErrors = new Set<unknown>();
   #next = 0;
+  readonly #pending = new Set<Promise<void>>();
 
   constructor(private readonly recordings: readonly KycastRecording[]) {}
 
@@ -204,11 +206,27 @@ class Replay {
       if (problems.length > 0 && !("error" in outcome)) throw new KycastReplayError(problems);
     };
 
-    return { env: createEnv(scope, lookup), settle };
+    const env = createEnv(scope, lookup);
+    let resolve!: () => void;
+    const pending = new Promise<void>((done) => (resolve = done));
+    this.#pending.add(pending);
+    return {
+      env,
+      settle: (outcome) => {
+        try {
+          settle(outcome);
+        } finally {
+          this.#pending.delete(pending);
+          resolve();
+        }
+      },
+    };
   }
 
   /** すべての記録が再生され、食い違いがなかったことを確かめる */
-  finish(): void {
+  async finish(): Promise<void> {
+    // Promise.all は最初の失敗で戻るが、開始済みのコールバックはまだ書き込みを行いうる。
+    while (this.#pending.size > 0) await Promise.all(this.#pending);
     for (const recording of this.recordings.slice(this.#next)) {
       this.mismatches.push(`Recorded invocation was not replayed: ${scopeLabel(recording.scope)}`);
     }
@@ -234,7 +252,11 @@ function createEnv(scope: KycastRecordingScope, lookup: (head: CallHead) => Kyca
       names.map((method) => [
         method,
         async (...args: unknown[]) =>
-          materialize(lookup({ ...(table === undefined ? {} : { table }), method, args: describeArgs(args) })),
+          materialize(lookup({
+            ...(table === undefined ? {} : { table }),
+            method,
+            args: describeArgs(prepareArgs(table, method, args)),
+          })),
       ])
     );
 
@@ -327,7 +349,7 @@ export async function replay<DB>(
   } catch (error) {
     failure = { error };
   }
-  state.finish();
+  await state.finish();
   // 記録どおりのエラーがそのまま run から出てきた再生は成功。run が捕まえた後に投げた別の例外は伝える
   if (failure && !state.reproducedErrors.has(failure.error)) throw failure.error;
 }

@@ -267,6 +267,41 @@ describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
       await replay<TestDB>(recordings[0], read);
     });
 
+    it("クラスで渡した条件も一度だけ評価し、継承した select を記録・再生する", async () => {
+      class Options {
+        private ids = ["1", "2"];
+        get select() { return ["id"] as const; }
+        condition = vi.fn((eb: ExpressionBuilder<TestDB, "orders">) => eb("id", "=", this.ids.shift()!));
+      }
+      const read = async (cast: Cast) => {
+        const options = new Options();
+        const row = await cast.table("orders")(({ findOne }) => findOne(options));
+        expect(options.condition).toHaveBeenCalledTimes(1);
+        return row;
+      };
+
+      expect(await read(kycast(ctx.db))).toEqual({ id: "1" });
+      const { settled, recordings } = await capture(ctx.db, read);
+      expect(settled).toEqual({ value: { id: "1" } });
+      expect(recordings[0].calls[0]).toMatchObject({
+        args: [{ select: ["id"], condition: { parameters: ["1"] } }],
+      });
+      await replay<TestDB>(recordings, read);
+    });
+
+    it("列挙できない forUpdate も記録し、トランザクション外なら拒否する", async () => {
+      const read = (cast: Cast) => cast.table("orders")(({ find }) => {
+        const options = { condition: (eb: ExpressionBuilder<TestDB, "orders">) => eb("id", "=", "1") };
+        return find(Object.defineProperty(options, "forUpdate", { value: true }));
+      });
+
+      await expect(read(kycast(ctx.db))).rejects.toBeInstanceOf(KycastInputError);
+      const { settled, recordings } = await capture(ctx.db, read);
+      expect(settled).toEqual({ error: expect.any(KycastInputError) });
+      expect(recordings[0].calls[0]).toMatchObject({ args: [{ forUpdate: true }] });
+      await replay<TestDB>(recordings, read);
+    });
+
     it("condition が投げた例外は、記録しても一度の評価でそのまま伝わる", async () => {
       const failure = new Error("no such filter");
       const condition = vi.fn((): never => {
@@ -350,6 +385,28 @@ describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
     expect(recordings[0].seq).toBeGreaterThan(recordings[1].seq!);
 
     await replay<TestDB>(recordings, concurrent);
+  });
+
+  it("Promise.all が先に失敗しても、残りのコールバックの書き込みを照合する", async () => {
+    const start = (cast: Cast, name: string) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const first = cast.table("orders")(async () => { throw new Error("known"); });
+      const second = cast.table("tags")(async ({ create }) => {
+        await gate;
+        return create({ id: "late", name });
+      });
+      const both = Promise.all([first, second]);
+      // Promise.all の失敗が呼び出し側に伝わってから、後続の書き込みを進める
+      void both.catch(() => undefined).then(release);
+      return { both, second };
+    };
+
+    const { recordings } = await capture(ctx.db, (cast) => start(cast, "original").second);
+    expect(recordings).toHaveLength(2);
+    await replay<TestDB>(recordings, (cast) => start(cast, "original").both);
+    const report = await mismatches(replay<TestDB>(recordings, (cast) => start(cast, "changed").both));
+    expect(report).toContain("Write differs from the recording");
   });
 
   describe("cast.query()", () => {
