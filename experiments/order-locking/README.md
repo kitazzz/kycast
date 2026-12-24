@@ -3,7 +3,19 @@
 This experiment reproduces the two-order example from [the v1 design discussion](https://github.com/kitazzz/kycast/issues/17).
 It uses the existing callback API. It requires no changes to the library.
 
-## Reproduce
+## Run the stable PostgreSQL regression
+
+The [locking suite](../../src/locking.test.ts) exercises both orders through the
+table helpers at READ COMMITTED. It uses separate connections and uniquely
+named tables on the test server configured by `KYCAST_PG_URL`. With this
+variable set, run `pnpm test:run src/locking.test.ts` from the repository
+root. CI runs it in both Kysely jobs. Without a URL, the suite skips.
+
+This test does not load Quint, Java, a trace or the experiment scripts.
+The optional experiment below adds model checking, ITF scheduling and
+a comparison of the recordings.
+
+## Reproduce the alpha experiment
 
 Use a non-root account on a Unix system with Node.js 24, pnpm, Java 21,
 Quint 0.35.1 and PostgreSQL 17 server binaries (`initdb` and `pg_ctl`) on
@@ -70,6 +82,8 @@ Forcing that same schedule with locking would block. Instead the test uses
 transaction commit, then checks that the second reads 5 and rejects.
 
 These results assume **PostgreSQL READ COMMITTED**, tested with PostgreSQL
-17.12. SQLite does not support this locking helper. A TailorDB dialect test
-checks emitted SQL, not hosted lock behavior. PGlite and `kycastMemory` do
-not establish the multi-connection blocking behavior tested here.
+17.12. SQLite lacks `FOR UPDATE`. [TailorDB supports the locking clause](https://docs.tailor.tech/guides/function/accessing-tailordb.html#lock-rows).
+The [official dialect test](../../src/tailordb.test.ts) executes a locking
+read in a transaction against a PGlite-backed client. That test does not
+measure blocking between hosted TailorDB sessions. PGlite and
+`kycastMemory` do not establish multi-connection behavior.
