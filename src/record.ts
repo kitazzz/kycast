@@ -183,6 +183,38 @@ export function describeArgs(args: readonly unknown[]): unknown[] {
   return encoded;
 }
 
+/**
+ * 引数の中の関数（condition など）を、一度だけ評価して同じ式（または同じ例外）を返す関数に置き換える。
+ * 記録用の文字列化と実際のクエリが別々に評価すると、呼ぶたびに値が変わる関数では
+ * 記録を有効にしただけで読む行が変わってしまう。関数を含まない値は複製せずそのまま返す。
+ */
+function evaluateOnce(value: unknown): unknown {
+  if (typeof value === "function") {
+    let settled: { result: unknown } | { error: unknown } | undefined;
+    return (...args: unknown[]) => {
+      if (!settled) {
+        try {
+          settled = { result: value(...args) };
+        } catch (error) {
+          settled = { error };
+        }
+      }
+      if ("error" in settled) throw settled.error;
+      return settled.result;
+    };
+  }
+  if (Array.isArray(value)) {
+    const items = value.map(evaluateOnce);
+    return items.some((item, i) => item !== value[i]) ? items : value;
+  }
+  if (typeof value !== "object" || value === null) return value;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const entries = Object.entries(value);
+  const replaced = entries.map(([key, item]) => [key, evaluateOnce(item)] as const);
+  return replaced.some(([, item], i) => item !== entries[i][1]) ? Object.fromEntries(replaced) : value;
+}
+
 let cold: Kysely<any> | undefined;
 
 /**
@@ -294,7 +326,8 @@ export function trackCalls<Env extends object>(
 ): Env {
   const tracked = Object.entries(env).map(([method, fn]) => [
     method,
-    async (...args: unknown[]) => {
+    async (...input: unknown[]) => {
+      const args = input.map(evaluateOnce);
       const entry: KycastRecordedTableCall = {
         ...(table === undefined ? {} : { table }),
         method,

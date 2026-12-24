@@ -507,6 +507,22 @@ describe("kycastMemory() recordings", () => {
   });
 });
 
+describe("kycastMemory() recording a stateful condition", () => {
+  it("evaluates it once, so recording does not change the row it reads", async () => {
+    const recordings: KycastRecording[] = [];
+    const read = (cast: Kycast<TestDB>) => {
+      const ids = ["A", "B"];
+      return cast.table("tags")(({ find }) => find({ condition: (eb) => eb("id", "=", ids.shift()!) }));
+    };
+    const tags = [{ id: "A", name: "a" }, { id: "B", name: "b" }];
+
+    expect(await read(kycastMemory<TestDB>({ tags }).cast)).toEqual([tags[0]]);
+    const recorded = kycastMemory<TestDB>({ tags }, { record: { write: (r) => void recordings.push(r) } });
+    expect(await read(recorded.cast)).toEqual([tags[0]]);
+    expect(recordings[0].calls[0]).toMatchObject({ args: [{ condition: { parameters: ["A"] } }] });
+  });
+});
+
 describe("README: In-memory mode", () => {
   interface ShopDB {
     orders: { id: string; customerId: string; status: string };
