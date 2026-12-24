@@ -14,6 +14,7 @@ import {
   coldDb,
   decode,
   describeArgs,
+  prepareArgs,
   describeError,
   encode,
   isRecording,
@@ -225,7 +226,11 @@ function createEnv(scope: KycastRecordingScope, lookup: (head: CallHead) => Kyca
       names.map((method) => [
         method,
         async (...args: unknown[]) =>
-          materialize(lookup({ ...(table === undefined ? {} : { table }), method, args: describeArgs(args) })),
+          materialize(lookup({
+            ...(table === undefined ? {} : { table }),
+            method,
+            args: describeArgs(prepareArgs(table, method, args)),
+          })),
       ])
     );
 
