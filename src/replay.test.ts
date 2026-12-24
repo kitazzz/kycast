@@ -387,6 +387,28 @@ describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
     await replay<TestDB>(recordings, concurrent);
   });
 
+  it("Promise.all が先に失敗しても、残りのコールバックの書き込みを照合する", async () => {
+    const start = (cast: Cast, name: string) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const first = cast.table("orders")(async () => { throw new Error("known"); });
+      const second = cast.table("tags")(async ({ create }) => {
+        await gate;
+        return create({ id: "late", name });
+      });
+      const both = Promise.all([first, second]);
+      // Promise.all の失敗が呼び出し側に伝わってから、後続の書き込みを進める
+      void both.catch(() => undefined).then(release);
+      return { both, second };
+    };
+
+    const { recordings } = await capture(ctx.db, (cast) => start(cast, "original").second);
+    expect(recordings).toHaveLength(2);
+    await replay<TestDB>(recordings, (cast) => start(cast, "original").both);
+    const report = await mismatches(replay<TestDB>(recordings, (cast) => start(cast, "changed").both));
+    expect(report).toContain("Write differs from the recording");
+  });
+
   describe("cast.query()", () => {
     it("発行したクエリと結果を記録し、DB なしで再生できる", async () => {
       const { settled, recordings } = await capture(ctx.db, (cast) => reserveOrderSafely(cast, "1"));

@@ -490,7 +490,7 @@ Write differs from the recording.
 
 Errors in a recording are thrown again during replay. `RecordNotFoundError` and `KycastInputError` keep their class. Other errors become an `Error` with the recorded `name`, `message` and `code`.
 
-A handler that runs several callbacks produces several recordings. Pass them as an array; `replay()` sorts them by `seq`, the order in which the callbacks were called. That also covers callbacks that ran concurrently, such as with `Promise.all`, as long as the handler calls them in the same order every time. If any recording has no `seq` because an earlier version wrote it, the array order is used. Put a request ID in `input` to group them.
+A handler that runs several callbacks produces several recordings. Pass them as an array; `replay()` sorts them by `seq`, the order in which the callbacks were called. That also covers callbacks that ran concurrently, such as with `Promise.all`, as long as the handler calls them in the same order every time. If one callback rejects early, `replay()` waits for the other callbacks that have already started and checks their writes and outcomes too. If any recording has no `seq` because an earlier version wrote it, the array order is used. Put a request ID in `input` to group them.
 
 ```ts
 await replay<DB>([orderRecording, paymentRecording], (cast) => checkout(cast, input))
