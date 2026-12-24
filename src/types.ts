@@ -174,7 +174,8 @@ export interface TableEnv<DB, TTable extends IdTable<DB>> {
   /**
    * 全行が同じ列の組み合わせを指定している必要がある（値が undefined の列は指定なし扱い）。
    * 列が揃わない入力は SQL を発行せず KycastInputError になる。
-   * 500 行ごとに分割して実行する。全体をまとめてロールバックしたい場合は
+   * 500 行ごとに分割して実行する。競合キーの重複は文ごとに扱われる: PostgreSQL とメモリでは同じ文の中の
+   * 重複はエラーになり、別の文にまたがる重複は後の行で更新する。全体をまとめてロールバックしたい場合は
    * トランザクションを渡すこと。
    */
   bulkUpsert<const S extends readonly ColumnOf<DB, TTable>[] = never>(

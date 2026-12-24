@@ -6,6 +6,15 @@ import type { IdTable, KyselyDb, ReadLockOptions, TableEnv } from "./types.js";
 
 const BULK_UPSERT_CHUNK_SIZE = 500;
 
+/** bulkUpsert の入力を文ごとに分ける。重複の検出と自動コミットの単位になるので、メモリでも同じ分け方をする */
+export function bulkUpsertChunks<T>(rows: readonly T[]): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < rows.length; i += BULK_UPSERT_CHUNK_SIZE) {
+    chunks.push(rows.slice(i, i + BULK_UPSERT_CHUNK_SIZE));
+  }
+  return chunks;
+}
+
 /**
  * WeakMap によるキャッシュ
  * 同じ db インスタンス + テーブル名なら同じ TableEnv インスタンスを返す
@@ -170,10 +179,10 @@ export function getOrCreateTableEnv<DB, TTable extends IdTable<DB>>(
       );
 
       const results: unknown[] = [];
-      for (let i = 0; i < rows.length; i += BULK_UPSERT_CHUNK_SIZE) {
+      for (const chunk of bulkUpsertChunks(rows)) {
         const query = k
           .insertInto(tableName)
-          .values(rows.slice(i, i + BULK_UPSERT_CHUNK_SIZE))
+          .values(chunk)
           .onConflict((oc: any) => oc.columns(conflictColumns).doUpdateSet(updateSet));
         results.push(...(await withReturning(query, options?.returning).execute()));
       }
