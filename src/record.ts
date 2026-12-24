@@ -63,6 +63,11 @@ export type KycastRecordedCall = KycastRecordedTableCall | KycastRecordedQuery;
 export interface KycastRecording {
   kycast: "recording";
   version: 1;
+  /**
+   * コールバックを呼び出した順に増える番号。記録は完了した順に書かれるので、並行に動いた
+   * コールバックを replay() が呼び出し順に並べ直すのに使う。この項目がない古い記録もある
+   */
+  seq?: number;
   name?: string;
   input?: unknown;
   scope: KycastRecordingScope;
@@ -294,8 +299,19 @@ function deliver(write: KycastRecorder, build: () => KycastRecording): void {
   }
 }
 
+let lastSeq = 0;
+
+/**
+ * 呼び出し順の番号。現在時刻（マイクロ秒の桁）から始めるので、別のプロセスの記録とも
+ * おおむね呼び出し順に並ぶ。同じプロセスでは、時計が戻っても必ず増える。
+ */
+function nextSeq(): number {
+  return (lastSeq = Math.max(lastSeq + 1, Date.now() * 1000));
+}
+
 /** コールバック1回ぶんの記録を集め、結果が決まったら送り出す */
 export function recordSession(options: KycastRecordOptions, scope: KycastRecordingScope) {
+  const seq = nextSeq();
   const startedAt = Date.now();
   const calls: KycastRecordedCall[] = [];
   return {
@@ -304,6 +320,7 @@ export function recordSession(options: KycastRecordOptions, scope: KycastRecordi
       deliver(options.write ?? writeLine, () => ({
         kycast: "recording",
         version: 1,
+        seq,
         ...(options.name === undefined ? {} : { name: options.name }),
         ...(options.input === undefined ? {} : { input: encode(options.input) }),
         scope,

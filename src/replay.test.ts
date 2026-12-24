@@ -319,9 +319,37 @@ describe.each(DIALECTS)("$name: record and replay", ({ create }) => {
 
       const partial = await mismatches(replay<TestDB>(recordings, (cast) => reserveOrder(cast, "1")));
       expect(partial).toContain('Recorded invocation was not replayed: table("tags")');
-      const swapped = await mismatches(replay<TestDB>([...recordings].reverse(), copyOrder));
+      // 番号があれば渡す順によらず呼び出し順に再生し、番号のない古い記録は渡した順に再生する
+      await replay<TestDB>([...recordings].reverse(), copyOrder);
+      const old = recordings.map(({ seq: _, ...rest }) => rest);
+      await replay<TestDB>(old, copyOrder);
+      const swapped = await mismatches(replay<TestDB>([...old].reverse(), copyOrder));
       expect(swapped).toContain('recorded: table("tags")\n   replayed: table("orders")');
     });
+  });
+
+  it("並行に動いたコールバックは、完了した順に関わらず呼び出し順に再生する", async () => {
+    // orders は tags の完了を待つので、呼び出しは orders → tags、完了は tags → orders になる
+    const concurrent = async (cast: Cast) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      return Promise.all([
+        cast.table("orders")(async ({ getOrThrow }) => {
+          await gate;
+          return (await getOrThrow("1")).status;
+        }),
+        cast.table("tags")(async ({ getOrThrow }) => (await getOrThrow("1")).name).finally(release),
+      ]);
+    };
+    const { settled, recordings } = await capture(ctx.db, concurrent);
+    expect(settled).toEqual({ value: ["PENDING", "rush"] });
+    expect(recordings.map((r) => r.scope)).toEqual([
+      { kind: "table", tables: ["tags"] },
+      { kind: "table", tables: ["orders"] },
+    ]);
+    expect(recordings[0].seq).toBeGreaterThan(recordings[1].seq!);
+
+    await replay<TestDB>(recordings, concurrent);
   });
 
   describe("cast.query()", () => {
@@ -794,7 +822,8 @@ describe("README: 出荷確定の記録と再生（PostgreSQL）", () => {
   });
 
   it("README の記録例と同じ形で、拒否した注文を記録する", () => {
-    const { durationMs, ...rejected } = cases()[1];
+    const { durationMs, seq, ...rejected } = cases()[1];
+    expect(seq).toBeGreaterThan(cases()[0].seq!);
     expect(durationMs).toBeGreaterThanOrEqual(0);
     expect(rejected).toEqual({
       kycast: "recording",

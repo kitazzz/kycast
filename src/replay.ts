@@ -83,6 +83,15 @@ function materialize(call: KycastRecordedCall): unknown {
   return decode(call.result);
 }
 
+/**
+ * 記録を、コールバックが呼び出された順に並べる。記録は完了した順に書かれるため、並行に動いた
+ * コールバックはログの順と呼び出しの順が違う。番号のない古い記録が混ざるときは渡された順のまま使う。
+ */
+function inInvocationOrder(recordings: readonly KycastRecording[]): readonly KycastRecording[] {
+  if (recordings.some((r) => typeof r.seq !== "number")) return recordings;
+  return [...recordings].sort((a, b) => a.seq! - b.seq!);
+}
+
 /** replay() 1回ぶんの状態。記録を順に消費し、食い違いを集める */
 class Replay {
   readonly mismatches: string[] = [];
@@ -301,7 +310,7 @@ export async function replay<DB>(
       'replay() expects a kycast recording: an object with kycast: "recording" and version: 1.'
     );
   }
-  const state = new Replay(recordings);
+  const state = new Replay(inInvocationOrder(recordings));
   let failure: { error: unknown } | undefined;
   try {
     await run(createCast<DB>(state));

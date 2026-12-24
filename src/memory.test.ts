@@ -485,7 +485,7 @@ describe("kycastMemory() recordings", () => {
     return pending.length;
   }
 
-  const strip = (recordings: KycastRecording[]) => recordings.map(({ durationMs: _, ...rest }) => rest);
+  const strip = (recordings: KycastRecording[]) => recordings.map(({ durationMs: _, seq: __, ...rest }) => rest);
 
   it("writes the same recordings as a database run, and they replay", async () => {
     const rows = [
