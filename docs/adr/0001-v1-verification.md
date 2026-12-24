@@ -111,8 +111,11 @@ Adopt two strategies for the v1 flow API.
 
 - On PostgreSQL and TailorDB, read an existing row with `forUpdate: true`
   and retain the transaction through the write.
-- Add a version guard to `update` for tables with a non-null integer
-  `version` column. This also gives SQLite a path without row locks.
+- Add a version guard to `update` for declared managed tables. Under
+  PostgreSQL READ COMMITTED, a concurrent commit can make an unlocked
+  read stale before the update. An explicit `expect` can also protect a
+  write based on an earlier preview outside the current transaction.
+  SQLite WAL can reject a stale snapshot before evaluating the guard.
 
 ```ts
 // Proposed v1 update option. Carry the version seen by read through the plan.
@@ -175,8 +178,11 @@ Strict comparison must cover both edits.
 Check each trace independently of baseline equality. Two matching runs
 can share the same risk. Within one attempt, pair a successful `get` or
 `getOrThrow` of an existing row with a later `update` or ID-targeted
-`upsert` by table and ID. Flag an unlocked read followed by an unguarded
-write. Report both stage IDs. No data-flow analysis through `decide` is
+`upsert` by table and ID. Flag an unlocked read followed by an unguarded write on an unmanaged
+table. On a managed table, a missing guard is a protocol violation or
+missing evidence, depending on whether the trace is complete. It does
+not qualify for an exception to the unguarded-write check. Report both
+stage IDs. No data-flow analysis through `decide` is
 required. This identifies a possible lost update. Confirm the race separately.
 
 A lock counts only if the observed read locks that row and the same
@@ -226,8 +232,8 @@ remaining checks below describe the proposed v1 features.
 
 | Environment | Scope of concurrency evidence |
 | --- | --- |
-| PostgreSQL READ COMMITTED | Independent connections check blocking, re-reading after commit and rejection. |
-| SQLite | No `FOR UPDATE`. Test the proposed version guard and distinguish busy errors from a zero-row conflict. |
+| PostgreSQL READ COMMITTED | Independent connections check locking reads and two unlocked reads where the stale guarded write matches zero rows. |
+| SQLite | No `FOR UPDATE`. Distinguish WAL snapshot failures from guarded updates matching zero rows. |
 | TailorDB | [Supports `FOR UPDATE`](https://docs.tailor.tech/guides/function/accessing-tailordb.html#lock-rows). The [official dialect test](../../src/tailordb.test.ts) executes a transactional locking read with a PGlite-backed client. Blocking across hosted sessions has not been tested here. |
 | PGlite and memory | Use for functional checks. They do not establish PostgreSQL multi-session behavior. |
 

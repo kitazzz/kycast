@@ -12,10 +12,12 @@ const rollup = join(root, "node_modules", ".bin", "rollup");
 execFileSync(rollup, ["-c", "rollup.dts.config.mjs", "--silent"], { cwd: root, stdio: "inherit" });
 
 const dts = join(root, "dist", "index.d.ts");
-copyFileSync(dts, join(root, "dist", "index.d.mts"));
+for (const name of ["index", "decision"]) {
+  copyFileSync(join(root, "dist", `${name}.d.ts`), join(root, "dist", `${name}.d.mts`));
+}
 
 const text = readFileSync(dts, "utf8");
-const required = ["declare function kycast", "declare function kycastLogger", "declare function replay", "interface KycastRecording", "declare class RecordNotFoundError", "interface TableEnv"];
+const required = ["declare function defineKycast", "declare function kycast", "declare function kycastLogger", "declare function replay", "interface KycastRecording", "declare class RecordNotFoundError", "interface TableEnv"];
 const missing = required.filter((s) => !text.includes(s));
 const localImports = text.match(/from ['"]\.{1,2}\//g);
 if (missing.length || localImports) {

@@ -2,6 +2,51 @@
 
 A thin [Kysely](https://kysely.dev/) wrapper that puts database I/O and business decisions in separate, clearly named places.
 
+## Flow API
+
+The Flow API on this branch lets you declare named reads, decisions and
+writes. The example assumes an existing `stocks` table with string IDs,
+integer stock counts and a non-null integer `version` initialized on insert.
+
+```ts
+import { defineKycast } from "kycast"
+import { accept, reject } from "kycast/decision"
+
+const cast = defineKycast<DB>().tables({ stocks: { version: "version" } })
+
+const reserve = cast.flow("reserveStock").table("stocks")
+  .read("load", async ({ stocks }, id: string) => {
+    const row = await stocks.findOne({
+      select: ["available"],
+      condition: eb => eb("id", "=", id),
+    })
+    return { id, row }
+  })
+  .decide("plan", ({ id, row }) =>
+    row && row.available > 0
+      ? accept({ id, available: row.available - 1 })
+      : reject("NoStock")
+  )
+  .write("save", ({ stocks }, { id, available }) =>
+    stocks.update(id, { available })
+  )
+
+const result = await cast.atomic(db, tx => reserve(tx, "east"))
+```
+
+The binding adds the ID and version to a managed read when needed and
+returns the requested projection to the flow. A managed update checks and
+increments the observed version in the same SQL statement. Every writer
+must advance that version. When submitting work based on an earlier
+preview, pass its expected version explicitly. A stale observation or
+failed guard should abort the transaction. Start any retry with fresh facts.
+
+Reuse the binding for sequential flows inside one transaction. `atomic`
+rolls back if the final result is a business rejection. Decision functions
+used by both the server and the browser can import from `kycast/decision`.
+The [verification ADR](docs/adr/0002-flow-composition.md) describes the
+guard and transaction rules.
+
 ## Motivation
 
 Suppose an AI coding agent adds a “Ship order” button and a batch job that ships eligible orders. Both work for the example order. In review, you still need to answer two questions: *Which orders should ship?* and *Can the customer go on credit hold between the check and the update?* When queries, conditions and writes are scattered across handlers, you have to trace each path to answer either question.

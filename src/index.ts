@@ -54,3 +54,8 @@ export type {
   TableWithId,
   UpsertOptions,
 } from "./types.js";
+
+export { defineKycast, StaleRead, WriteConflict } from "./flow-binding.js";
+export type { Binding, Factory, ReadTables, VersionRules, WriteTables } from "./flow-binding.js";
+export { accept, reject } from "./decision.js";
+export type { FactsOf, RejectionOf, ValueOf } from "./decision.js";
