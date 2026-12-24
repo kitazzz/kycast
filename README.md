@@ -665,6 +665,8 @@ pnpm check:package   # pack, then install into clean ESM/CJS projects and type-c
 
 See [CHANGELOG.md](./CHANGELOG.md) for breaking changes.
 
+For the proposed v1 scope and release criteria, see [ADR 0001 — Make TypeScript flows verifiable in review](./docs/adr/0001-v1-verification.md).
+
 ## License
 
 MIT
