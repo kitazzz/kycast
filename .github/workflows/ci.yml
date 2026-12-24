@@ -13,6 +13,15 @@ jobs:
       matrix:
         # Lowest supported and latest Kysely within the peer range.
         kysely: ["0.28.0", "0.29"]
+    # PGlite has a single connection, so the row lock tests need a real server.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -25,6 +34,8 @@ jobs:
         run: pnpm add -D kysely@${{ matrix.kysely }}
       - run: pnpm typecheck
       - run: pnpm test:run
+        env:
+          KYCAST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
       - run: pnpm build
       - name: Check packed tarball from clean ESM/CJS consumers
         run: pnpm check:package

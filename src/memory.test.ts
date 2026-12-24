@@ -382,6 +382,18 @@ describe("kycastMemory()", () => {
       expect(memory.rows("customers")).toEqual([{ id: "c1", email: "outside@example.com", creditHold: false }]);
     });
 
+    it("does not lock rows: an outside update between a locking read and the first write is overwritten", async () => {
+      // データベースなら外の更新はコミットまで待つ（locking.test.ts）。メモリでは待たせられないという制限を固定する
+      const memory = kycastMemory<TestDB>({ tags: [{ id: "1", name: "first" }] });
+      await memory.transaction(async (cast) => {
+        const tags = cast.table("tags");
+        const row = await tags(({ getOrThrow }) => getOrThrow("1", { forUpdate: true }));
+        await memory.cast.table("tags")(({ update }) => update("1", { name: "outside" }));
+        await tags(({ update }) => update("1", { name: `${row.name}!` }));
+      });
+      expect(memory.rows("tags")).toEqual([{ id: "1", name: "first!" }]);
+    });
+
     it("leaves a row created outside alone when the transaction created and deleted the same id", async () => {
       const memory = kycastMemory<DB>();
       await memory.transaction(async (cast) => {
