@@ -7,13 +7,21 @@
 ## Context
 
 [ADR 0001](./0001-v1-verification.md) leaves transaction boundaries to the
-caller. In the [first checkout](https://github.com/kitazzz/kycast/blob/c73e3271d085069c6d947df11598e4cc33a9eecb/experiments/flow-api/orders.ts#L136-L156)
-the caller had to translate rejection into an exception and catch it after
-rollback. Removing that code still type-checked. An order could then commit
+caller. The first checkout needed this application-specific translation.
+
+```ts
+// Inside the transaction
+const result = await consumeQuota(tx, order.value)
+if (result.kind === "rejected") throw new UndoOrder(result)
+return result
+```
+
+The caller then caught `UndoOrder` outside the transaction and restored
+its outcome. Removing that code still type-checked. An order could then commit
 despite a quota rejection. A reviewer could miss this by looking only at
 the two flow outcomes.
 
-The four [order examples](../../experiments/flow-api/orders.ts) also exposed
+The original four [order examples](../../experiments/flow-api/orders.ts) also exposed
 a trade-off. Inline decisions infer their inputs easily. Named decisions
 are easier to test and share with a client preview. The API should support
 both inference and reuse.
@@ -94,9 +102,40 @@ Isolation of imports cannot guarantee purity. Keep effect checks in lint.
 Use `defineKycast<DB>().tables(...)` to retain literal version columns.
 Export one factory for SQL and memory. Keep configuration outside the shared
 table cache. Exclude managed columns from patches and check at runtime.
-The prototype covers create and update. Automatic increments alone cannot
-detect stale writes. The proposed guards in ADR 0001 and other write paths
-still require implementation.
+Initialize the version on create. Every writer must advance it. Raw SQL,
+triggers, upserts and bulk writes still need an explicit integration strategy.
+
+### Keep observed versions on the transaction binding
+
+The [fifth scenario](../../experiments/flow-api/optimistic.ts) compares
+the same SQLite order with automatic and explicit guards. Both check the
+observed version and advance it in one SQL statement. Prefer the automatic
+path. Declare the concurrency rule once on the table. This revises the
+explicit token handoff in ADR 0001. A normal update cannot omit the guard.
+
+- Keep observations on one binding, indexed by table and row ID. Reuse that
+  binding across composed flows in one transaction. Never put observations
+  on shared helpers or the factory. A read needs the ID and version before
+  projecting business facts. A changed version on reread is a conflict.
+- An update consumes its observation. Read again before a subsequent plan.
+  Refuse an unread update unless the caller supplies an explicit expected
+  version. That version cannot override a different observation. There is
+  no unconditional fallback. No managed update outside a transaction.
+- Require a matching row and version. A missing or stale row raises
+  `WriteConflict` and aborts the transaction. The [two-connection SQLite
+  test](../../experiments/flow-api/optimistic.test.ts) observes
+  `SQLITE_BUSY_SNAPSHOT` when another writer commits first in WAL mode.
+  Preserve that driver error separately. Retry the whole transaction with
+  fresh facts. Neither failure is a business rejection.
+- The automatic path reuses `planOrder` unchanged. The explicit control
+  needs a policy wrapper to carry a token the preview never uses. Record
+  the observed and applied versions, guard source and affected row count
+  at the binding, outside the policy. Verify these in traces. A guard
+  cannot prove the business calculation used the right input.
+
+The experiment rejects incomplete projections. Production code may retrieve
+metadata internally before projecting the requested fields. Test that a
+missing observation can never silently enable an unguarded update.
 
 Require nonempty IDs at definition time and reject duplicate stage IDs
 within a flow. Use `inspect` to resolve project-wide flow ID collisions.
@@ -115,6 +154,10 @@ definition as multiple flows.
   A declined line in an accepted basket does not count as a rejected flow.
   A rollback or a different transaction is a negative control. Missing evidence leaves a required
   check incomplete.
+
+- Lead PR reports with any change to `onRejection: "commit"` alongside
+  policy exceptions, even when fixtures show identical results. Explicit
+  intent does not establish approval.
 
 These are requirements for strict replay. The prototype changes no public
 exports and implements no new recording or replay engine.

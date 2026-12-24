@@ -17,7 +17,7 @@ type Basket = Pick<Order, "id" | "customerId"> & { lines: readonly Line[] };
 type Stocks = ReadTables<DB, "stocks">;
 
 // The preview needs the facts used by the policy, not a managed DB version.
-function stockFacts({ id, available, safety }: DB["stocks"]) {
+export function stockFacts({ id, available, safety }: DB["stocks"]) {
   return { id, available, safety };
 }
 
@@ -39,12 +39,12 @@ export async function loadBackup({ stocks }: Stocks, { backupId, ...plan }: Valu
 export async function loadLines({ stocks }: Stocks, order: Basket) {
   const ids = [...new Set(order.lines.map(line => line.stockId))];
   const rows = ids.length ? await stocks.find({
-    select: ["id", "available", "safety"],
+    select: ["id", "available", "safety", "version"],
     condition: eb => eb("id", "in", ids),
     orderBy: [{ column: "id", direction: "asc" }],
     forUpdate: true,
   }) : [];
-  return { order, rows };
+  return { order, rows: rows.map(stockFacts) };
 }
 
 export async function loadQuota({ quotas }: ReadTables<DB, "quotas">, order: Order) {

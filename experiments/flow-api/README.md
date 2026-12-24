@@ -91,12 +91,31 @@ carry a managed field, so the prototype also gives that field the type
 The factory copies the rules once and wraps cached helpers per binding.
 A flow rejects a binding from another factory. The cache test uses two
 factories on one Kysely transaction. Applications should export one.
-The experiment initializes the version on create and increments it on
-update. Flows use locking reads. An increment alone cannot prevent a stale
-write. Memory serializes increments within a binding and cannot establish
-multi-session SQL behavior.
+The experiment initializes managed versions on create and guards updates.
+Memory serializes increments within a binding. Check multi-session behavior
+separately.
 
-## Four cases to review
+## Compare version transport on SQLite
+
+Read [both variants](./optimistic.ts) and run the [SQLite tests](./optimistic.test.ts).
+They use temporary files with independent connections and WAL enabled.
+
+| | Binding tracks the read | Explicit control |
+| --- | --- | --- |
+| Read | Project only business facts after observing the row | Return the version too |
+| Decide | Reuse `planOrder` | Wrap the plan to carry the token |
+| Write | `update(id, patch)` | `update(id, patch, { expect: { version } })` |
+| Stale or deleted row | `WriteConflict` | `WriteConflict` |
+| Concurrent commit after read | `SQLITE_BUSY_SNAPSHOT` | `SQLITE_BUSY_SNAPSHOT` |
+
+Use the binding default. A successful order saves 30 units, leaving 5 at
+version 8. For the concurrent control another connection leaves 34 at
+version 8. The original transaction aborts. Retrying from a fresh read
+rejects the order by one unit and saves no order. A separate test inserts
+an intervening statement on the same connection to exercise a zero-row
+update independently of SQLite snapshot behavior.
+
+## Five cases to review
 
 | Scenario | What to check |
 | --- | --- |
@@ -104,6 +123,7 @@ multi-session SQL behavior.
 | `splitOrder` | The second read carries the order, first stock, first share and shortfall. It skips the backup query if the first stock suffices. Reversed warehouse priorities require a lock ordering or retry policy. |
 | `placeBasket` | A declined line consumes nothing. A smaller later line can fit. Compare `value.declined` even across two accepted results. A wholly declined basket uses rejection detail. |
 | `checkout` | Both flows share a transaction. Compare the saved order, stock, version and quota as well as the return value. |
+| `placeOptimistic` | Reuse the preview policy and compare with `placeExplicit`. The database enforces the same predicate in both cases. |
 
 ## Try it
 
@@ -119,7 +139,7 @@ pnpm test:run experiments/flow-api
 tests](./flow.test.ts) cover local IDs and stage boundaries. The experiment
 requires no external service. The real PostgreSQL locking suite remains separate.
 
-No public exports or dependencies change. Guarded updates, upserts, new
+No public exports or dependencies change. Upserts, new
 recordings, trace checks, strict replay, lint and project-wide inspection
 remain in [#15](https://github.com/kitazzz/kycast/issues/15). Discuss open
 questions in [#17](https://github.com/kitazzz/kycast/issues/17).

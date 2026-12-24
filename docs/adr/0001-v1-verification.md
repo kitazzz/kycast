@@ -6,6 +6,8 @@
 
 [ADR 0002](./0002-flow-composition.md) proposes the factory, reusable
 policies and a caller-selected rollback boundary based on the order prototype.
+Its fifth scenario revises version transport. The binding supplies the
+default guard. The explicit handoff below remains a comparison case.
 
 ## Context
 

@@ -86,13 +86,12 @@ describe.each([
       .decide("plan", (id: string) => accept({ id, safety: 0, available: 10 }))
       .write("save", ({ stocks }, row) => stocks.create(row));
     const adjust = cast.flow("adjust").table("stocks")
-      .decide("plan", (id: string) => accept(id))
-      .write("save", ({ stocks }, id) => Promise.all([
-        stocks.update(id, { available: 8 }),
-        stocks.update(id, { available: 7 }),
-      ]));
+      .read("stock", ({ stocks }, id: string) => stocks.getOrThrow(id))
+      .decide("plan", stock => accept(stock))
+      .write("save", ({ stocks }, stock) => stocks.update(stock.id, { available: stock.available - 1 }));
     await transaction(async tx => {
       expect(await createStock(tx, "north")).toMatchObject({ value: { version: 1 } });
+      await adjust(tx, "north");
       await adjust(tx, "north");
     });
     expect((await snapshot()).stocks.find(s => s.id === "north")?.version).toBe(3);
