@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, expectTypeOf, it } from "vitest"
 import { KycastConstraintError, KycastInputError } from "./errors.js";
 import { kycast, type Kycast } from "./kycast.js";
 import { kycastMemory } from "./memory.js";
-import type { KycastRecording } from "./record.js";
+import { parseRecordings, type KycastRecording } from "./record.js";
 import { replay } from "./replay.js";
 import { DIALECTS, type TestContext, type TestDB } from "./test-dialects.js";
 
@@ -520,6 +520,56 @@ describe("kycastMemory() recording a stateful condition", () => {
     const recorded = kycastMemory<TestDB>({ tags }, { record: { write: (r) => void recordings.push(r) } });
     expect(await read(recorded.cast)).toEqual([tags[0]]);
     expect(recordings[0].calls[0]).toMatchObject({ args: [{ condition: { parameters: ["A"] } }] });
+  });
+});
+
+describe("replaying KycastConstraintError", () => {
+  const create = (lines: string[]) =>
+    kycastMemory<TestDB>(
+      { tags: [{ id: "A", name: "a" }] },
+      {
+        constraints: { tags: { required: ["name"] } },
+        record: { write: (r) => void lines.push(JSON.stringify(r)) },
+      }
+    );
+  /** 制約違反から回復するハンドラー。どの制約に反したかで結果を変える */
+  const add = (id: string, name: string | null) => (cast: Kycast<TestDB>) =>
+    cast.table("tags")(async ({ create }) => {
+      try {
+        await create({ id, name: name as string });
+        return "created";
+      } catch (error) {
+        if (!(error instanceof KycastConstraintError)) throw error;
+        return [error.table, error.columns, error.constraint];
+      }
+    });
+
+  it.each([
+    ["unique", add("A", "again"), ["tags", ["id"], "unique"]],
+    ["required", add("B", null), ["tags", ["name"], "required"]],
+  ] as const)("restores the class and details of a %s violation", async (_kind, handler, expected) => {
+    const lines: string[] = [];
+    expect(await handler(create(lines).cast)).toEqual(expected);
+    await replay<TestDB>(parseRecordings(lines.join("\n")), handler);
+  });
+
+  it("still reads recordings written without the constraint details", async () => {
+    const lines: string[] = [];
+    const handler = (cast: Kycast<TestDB>) => cast.table("tags")(({ create }) => create({ id: "A", name: "again" }));
+    await handler(create(lines).cast).catch(() => undefined);
+    const old = JSON.parse(lines[0], (key, value) =>
+      key === "columns" || key === "constraint" ? undefined : value
+    ) as KycastRecording;
+    expect(old.calls[0].error).not.toHaveProperty("constraint");
+
+    let caught: unknown;
+    await replay<TestDB>(old, (cast) =>
+      handler(cast).catch((error: unknown) => {
+        caught = error;
+        throw error;
+      })
+    );
+    expect(caught).toMatchObject({ name: "KycastConstraintError" });
   });
 });
 

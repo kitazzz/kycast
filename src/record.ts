@@ -9,7 +9,7 @@ import {
   type CompiledQuery,
   type QueryExecutor,
 } from "kysely";
-import { RecordNotFoundError } from "./errors.js";
+import { KycastConstraintError, RecordNotFoundError } from "./errors.js";
 import type { Outcome } from "./runner.js";
 
 // --- 記録の形式（JSON にそのまま書ける値だけで構成する） ---
@@ -28,10 +28,14 @@ export interface KycastRecordedError {
   message: string;
   /** ドライバーが付与するエラーコード（例: PostgreSQL の "23505"） */
   code?: string;
-  /** RecordNotFoundError のとき */
+  /** RecordNotFoundError と KycastConstraintError のとき */
   table?: string;
   /** RecordNotFoundError のとき */
   id?: string;
+  /** KycastConstraintError のとき */
+  columns?: string[];
+  /** KycastConstraintError のとき */
+  constraint?: "unique" | "required";
 }
 
 /** Table API と JOIN ヘルパーの呼び出し1回 */
@@ -264,6 +268,9 @@ export function describeError(error: unknown): KycastRecordedError {
         message: String(e.message ?? error),
         ...(typeof e.code === "string" || typeof e.code === "number" ? { code: String(e.code) } : {}),
         ...(error instanceof RecordNotFoundError ? { table: error.table, id: error.id } : {}),
+        ...(error instanceof KycastConstraintError
+          ? { table: error.table, columns: [...error.columns], constraint: error.constraint }
+          : {}),
       };
     },
     () => ({ name: "Error", message: "The error could not be recorded." })
@@ -436,7 +443,7 @@ export function recordQueries(calls: KycastRecordedCall[], executor: QueryExecut
 
 /**
  * ログのテキスト（1行1 JSON）から kycast の記録だけを取り出す。
- * 他の行や JSON でない行は読み飛ばす。
+ * 他の行、JSON でない行、必要な項目が欠けた記録は読み飛ばす。
  */
 export function parseRecordings(text: string): KycastRecording[] {
   const recordings: KycastRecording[] = [];
@@ -449,17 +456,60 @@ export function parseRecordings(text: string): KycastRecording[] {
   return recordings;
 }
 
-export function isRecording(value: unknown): value is KycastRecording {
-  const r = value as Partial<KycastRecording> | null;
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isStrings = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+const optional = (value: unknown, type: "string" | "number") => value === undefined || typeof value === type;
+
+const JOIN_KINDS: readonly unknown[] = ["innerJoin", "leftJoin", "rightJoin", "fullJoin"] satisfies JoinKind[];
+
+function isScope(scope: unknown): scope is KycastRecordingScope {
+  if (!isObject(scope)) return false;
+  if (scope.kind === "table") return isStrings(scope.tables) && scope.tables.length > 0;
+  if (scope.kind === "query") return true;
+  return JOIN_KINDS.includes(scope.kind) && isStrings(scope.on) && scope.on.length === 2;
+}
+
+/** error は省略できるが、あるなら name と message を持つ */
+function hasValidError(value: Record<string, unknown>): boolean {
+  const { error } = value;
+  if (error === undefined) return true;
+  // 古い記録には詳細情報がない。含まれている場合はエラーの復元に使う前に検査する。
   return (
-    typeof r === "object" &&
-    r !== null &&
-    r.kycast === "recording" &&
-    r.version === 1 &&
-    typeof r.scope === "object" &&
-    r.scope !== null &&
-    Array.isArray(r.calls) &&
-    typeof r.outcome === "object" &&
-    r.outcome !== null
+    isObject(error) &&
+    typeof error.name === "string" &&
+    typeof error.message === "string" &&
+    optional(error.code, "string") &&
+    optional(error.table, "string") &&
+    optional(error.id, "string") &&
+    (error.columns === undefined || isStrings(error.columns)) &&
+    (error.constraint === undefined || error.constraint === "unique" || error.constraint === "required")
+  );
+}
+
+function isCall(call: unknown, scope: KycastRecordingScope): call is KycastRecordedCall {
+  if (!isObject(call) || !hasValidError(call)) return false;
+  if (scope.kind === "query") {
+    return typeof call.sql === "string" && Array.isArray(call.parameters) && typeof call.write === "boolean";
+  }
+  if ("sql" in call || typeof call.method !== "string" || !Array.isArray(call.args)) return false;
+  return scope.kind === "table"
+    ? typeof call.table === "string" && scope.tables.includes(call.table)
+    : call.table === undefined && call.method === "find";
+}
+
+/** 再生に使う項目がすべて揃っているか。ログの途中で切れた行や手で編集した行を、再生の前に見つける */
+export function isRecording(value: unknown): value is KycastRecording {
+  if (!isObject(value) || !isScope(value.scope)) return false;
+  const { scope } = value;
+  return (
+    value.kycast === "recording" &&
+    value.version === 1 &&
+    optional(value.seq, "number") &&
+    Array.isArray(value.calls) &&
+    value.calls.every((call) => isCall(call, scope)) &&
+    isObject(value.outcome) &&
+    hasValidError(value.outcome)
   );
 }
