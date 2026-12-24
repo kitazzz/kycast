@@ -1,7 +1,8 @@
-import { sql, type Insertable, type Updateable } from "kysely";
+import { sql, type Insertable, type Kysely, type Updateable } from "kysely";
 import { kycast, type Kycast } from "../../src/kycast.js";
 import { kycastMemory, type KycastMemory } from "../../src/memory.js";
 import type { ColumnOf, IdTable, KyselyDb, Row, TableEnv } from "../../src/types.js";
+import type { Decision } from "./decision.js";
 import { flowFor } from "./flow.js";
 
 type NumericColumn<DB, T extends IdTable<DB>> = {
@@ -41,12 +42,23 @@ type Helpers = {
   update(id: string, patch: Data): Promise<Data>;
 };
 
+const memoryOwner = Symbol("memoryOwner");
+type Memory<DB, Rules> = Pick<KycastMemory<DB>, "rows" | "snapshot"> & {
+  readonly [memoryOwner]: symbol;
+  transaction<R>(fn: (tx: Binding<DB, Rules>) => Promise<R>): Promise<R>;
+};
+type Store<DB, Rules> = Kysely<DB> | Memory<DB, Rules>;
+type AtomicOptions = { onRejection?: "rollback" | "commit" };
+
 export interface Factory<DB, Rules extends VersionRules<DB>> {
   (tx: KyselyDb<DB>): Binding<DB, Rules>;
   flow: ReturnType<typeof flowFor<DB, Rules>>;
-  memory(seed?: Parameters<typeof kycastMemory<DB>>[0]): Pick<KycastMemory<DB>, "rows" | "snapshot"> & {
-    transaction<R>(fn: (tx: Binding<DB, Rules>) => Promise<R>): Promise<R>;
-  };
+  memory(seed?: Parameters<typeof kycastMemory<DB>>[0]): Memory<DB, Rules>;
+  atomic<R extends Decision>(
+    db: Store<DB, Rules>,
+    work: (tx: Binding<DB, Rules>) => Promise<R>,
+    options?: AtomicOptions
+  ): Promise<R>;
 }
 
 export function defineKycast<DB>() {
@@ -117,11 +129,47 @@ export function defineKycast<DB>() {
         };
       }
 
-      return Object.assign((tx: KyselyDb<DB>) => bind(kycast(tx), false), {
+      const cast = (tx: KyselyDb<DB>) => bind(kycast(tx), false);
+
+      async function atomic<R extends Decision>(
+        db: Store<DB, Rules>,
+        work: (tx: Binding<DB, Rules>) => Promise<R>,
+        { onRejection = "rollback" }: AtomicOptions = {}
+      ): Promise<R> {
+        // Only this call's private signal can turn an exception back into a
+        // business result. A failed rollback must still escape as a failure.
+        let rollback: { signal: Error; result: R } | undefined;
+        async function run(tx: Binding<DB, Rules>) {
+          const result = await work(tx);
+          if (result?.kind === "accepted" && "value" in result) return result;
+          if (result?.kind !== "rejected" || typeof result.code !== "string") {
+            throw new TypeError("atomic must return an accepted or rejected result");
+          }
+          if (onRejection === "commit") return result;
+          rollback = { signal: new Error("Rollback on rejection"), result };
+          throw rollback.signal;
+        }
+
+        try {
+          if (memoryOwner in db) {
+            if (db[memoryOwner] !== owner) throw new Error("Use memory from the same factory");
+            return await db.transaction(run);
+          }
+          if (db.isTransaction) throw new Error("atomic needs a database, not an open transaction");
+          return await db.transaction().execute(tx => run(cast(tx)));
+        } catch (error) {
+          if (rollback && error === rollback.signal) return rollback.result;
+          throw error;
+        }
+      }
+
+      return Object.assign(cast, {
+        atomic,
         flow: flowFor<DB, Rules>(owner),
         memory(seed?: Parameters<typeof kycastMemory<DB>>[0]) {
           const memory = kycastMemory<DB>(seed);
           return {
+            [memoryOwner]: owner,
             rows: memory.rows,
             snapshot: memory.snapshot,
             transaction<R>(fn: (tx: Binding<DB, Rules>) => Promise<R>) {

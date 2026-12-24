@@ -1,7 +1,9 @@
 // Compile with tsc -p experiments/flow-api. These examples never run.
 import { defineKycast } from "./binding.js";
-import { accept } from "./flow.js";
-import { cast, placeOrder, type DB } from "./orders.js";
+import { accept, type FactsOf, type RejectionOf, type ValueOf } from "./flow.js";
+import { cast, checkout, consumeQuota, placeBasket, placeOrder, type DB } from "./orders.js";
+import { planFirstShare, planOrder } from "./policy.js";
+import type { loadStock } from "./reads.js";
 
 function check() {
   // @ts-expect-error the table does not exist
@@ -53,4 +55,42 @@ function checkDetail(result: Awaited<ReturnType<typeof placeOrder>>) {
   }
   // @ts-expect-error other rejections have no shortage detail
   return result.detail;
+}
+
+function checkComposition(db: Parameters<typeof checkout>[0]) {
+  // @ts-expect-error a missing return cannot commit an atomic block
+  cast.atomic(db, async () => {});
+  // @ts-expect-error return an outcome, not an unwrapped order
+  cast.atomic(db, async () => ({ quantity: 30 }));
+  // @ts-expect-error only the explicit commit option keeps previous writes on rejection
+  cast.atomic(db, async () => accept(1), { onRejection: "ignore" });
+
+  const quota: RejectionOf<typeof consumeQuota> = { kind: "rejected", code: "QuotaExceeded", detail: { shortBy: 2 } };
+  const later: RejectionOf<typeof checkout> = quota;
+  const first: RejectionOf<typeof checkout> = { kind: "rejected", code: "UnknownStock" };
+  // @ts-expect-error shortage detail is required
+  const incomplete: RejectionOf<typeof checkout> = { kind: "rejected", code: "QuotaExceeded" };
+  // @ts-expect-error no other flow can introduce a new reason
+  const unknown: RejectionOf<typeof checkout> = { kind: "rejected", code: "Other" };
+  const value: ValueOf<typeof checkout> = { id: "o1", customerId: "buyer", quantity: 1 };
+  // @ts-expect-error a successful flow returns the saved order, not the plan
+  value.remaining;
+  // @ts-expect-error the synchronous policy also preserves its specific rejection codes
+  const wrong: RejectionOf<typeof planOrder> = quota;
+}
+
+function checkFacts(facts: FactsOf<typeof loadStock>, share: ValueOf<typeof planFirstShare>) {
+  const needed: number = share.needed;
+  planOrder(facts);
+  // @ts-expect-error the policy needs the facts returned by the read
+  planOrder({ order: facts.order });
+  // @ts-expect-error the read does not expose a DB version to the preview
+  facts.stock?.version;
+}
+
+function checkPartial(result: ValueOf<typeof placeBasket>) {
+  const reason = result.declined[0].reason;
+  if (reason.code === "InsufficientStock") return reason.detail.shortBy;
+  // @ts-expect-error invalid quantities and missing rows have no shortage amount
+  return reason.detail.shortBy;
 }

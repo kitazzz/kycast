@@ -1,17 +1,9 @@
 // Experimental API only. No import from the public package entry point.
 import type { Binding, ReadTables, VersionRules, WriteTables } from "./binding.js";
 import type { IdTable } from "../../src/types.js";
+import { accept, type Accepted, type Decision, type Rejected } from "./decision.js";
 
-type Accepted<T> = { kind: "accepted"; value: T };
-type Rejected = { kind: "rejected"; code: string; detail?: unknown };
-type Decision = Accepted<unknown> | Rejected;
-export const accept = <T>(value: T): Accepted<T> => ({ kind: "accepted", value });
-
-export function reject<C extends string>(code: C): { kind: "rejected"; code: C };
-export function reject<C extends string, D>(code: C, detail: D): { kind: "rejected"; code: C; detail: D };
-export function reject(code: string, detail?: unknown): Rejected {
-  return detail === undefined ? { kind: "rejected", code } : { kind: "rejected", code, detail };
-}
+export { accept, reject, type FactsOf, type RejectionOf, type ValueOf } from "./decision.js";
 
 type Kind = "read" | "decide" | "write";
 type Stage = { id: string; kind: Kind };
